@@ -1,0 +1,11 @@
+{
+  "experiment": "Full-CoEvolution (error=0.0)",
+  "total_episodes": 10,
+  "success_count": 7,
+  "success_rate": 0.7,
+  "json_valid_rate": 1.0,
+  "tool_error_count": 0,
+  "sop_error_count": 9,
+  "sft_success_samples": 7,
+  "sft_correction_samples": 0
+}

@@ -1,0 +1,12 @@
+torch
+transformers
+peft
+accelerate
+pyyaml
+pyarrow
+tqdm
+colorama
+pydantic>=2.0
+pytest
+alfworld
+

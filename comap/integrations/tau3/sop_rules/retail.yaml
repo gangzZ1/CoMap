@@ -1,0 +1,25 @@
+cancel_order:
+  preconditions:
+    identity_verified: true
+    order_status:
+      in: [pending, processing]
+  required_before:
+    - verify_customer
+  forbidden_after:
+    - issue_refund
+
+issue_refund:
+  preconditions:
+    return_status:
+      in: [received, approved]
+
+check_return_eligibility:
+  preconditions:
+    identity_verified: true
+
+query_order:
+  preconditions:
+    identity_verified: true
+
+verify_customer:
+  preconditions: {}

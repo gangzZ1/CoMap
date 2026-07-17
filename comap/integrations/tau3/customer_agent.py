@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+import random
+from typing import Any, Optional
+
+
+class Tau3CustomerAgent:
+    def __init__(
+        self,
+        *,
+        intent: str = "query_order",
+        customer_id: str = "C001",
+        order_id: str = "A1024",
+        max_turns: int = 10,
+        seed: Optional[int] = None,
+    ):
+        self._intent = intent
+        self._customer_id = customer_id
+        self._order_id = order_id
+        self._max_turns = max_turns
+        self._rng = random.Random(seed)
+        self._turn_count = 0
+        self._provided_info: dict[str, Any] = {
+            "customer_id": customer_id,
+            "order_id": order_id,
+        }
+        self._finished = False
+        self._satisfied = False
+
+    @property
+    def intent(self) -> str:
+        return self._intent
+
+    @property
+    def is_finished(self) -> bool:
+        return self._finished
+
+    @property
+    def is_satisfied(self) -> bool:
+        return self._satisfied
+
+    def reset(self) -> str:
+        self._turn_count = 0
+        self._finished = False
+        self._satisfied = False
+        return self._generate_initial_utterance()
+
+    def respond(self, agent_response: str, *, tool_result: Optional[dict[str, Any]] = None) -> str:
+        self._turn_count += 1
+
+        if self._detect_task_complete(tool_result):
+            self._finished = True
+            self._satisfied = True
+            return "Thank you, that resolves my issue."
+
+        if self._detect_task_failed(tool_result):
+            self._finished = True
+            self._satisfied = False
+            return "I don't think this is working out. Goodbye."
+
+        if self._turn_count >= self._max_turns:
+            self._finished = True
+            self._satisfied = False
+            return "This is taking too long. I need to go."
+
+        if self._is_asking_for_info(agent_response):
+            return self._provide_requested_info(agent_response)
+
+        return self._generate_generic_response()
+
+    def _generate_initial_utterance(self) -> str:
+        templates = {
+            "query_order": f"Hi, I'd like to check the status of my order {self._order_id}.",
+            "cancel_order": f"Hello, I want to cancel my order {self._order_id}.",
+            "return_order": f"Hi, I need to return my order {self._order_id}. How do I do that?",
+        }
+        return templates.get(self._intent, f"Hello, I need help with my order {self._order_id}.")
+
+    def _detect_task_complete(self, tool_result: Optional[dict[str, Any]]) -> bool:
+        if tool_result is None or not tool_result.get("success"):
+            return False
+        tool_name = tool_result.get("tool_name", "")
+        result_data = tool_result.get("result_data", {})
+        if self._intent == "query_order" and tool_name == "query_order":
+            return True
+        if self._intent == "cancel_order" and result_data.get("order_status") == "cancelled":
+            return True
+        if self._intent == "return_order" and tool_name in ("check_return_eligibility", "issue_refund"):
+            return result_data.get("refund_status") == "issued"
+        return False
+
+    def _detect_task_failed(self, tool_result: Optional[dict[str, Any]]) -> bool:
+        if tool_result is not None and not tool_result.get("success"):
+            error_msg = tool_result.get("error_message", "")
+            if "not found" in error_msg.lower():
+                return True
+        return False
+
+    def _is_asking_for_info(self, agent_response: str) -> bool:
+        lower = agent_response.lower()
+        info_keywords = [
+            "customer id", "order id", "email", "verify",
+            "confirm", "please provide", "can you give",
+            "what is", "what's your",
+        ]
+        return any(kw in lower for kw in info_keywords)
+
+    def _provide_requested_info(self, agent_response: str) -> str:
+        lower = agent_response.lower()
+        if "customer id" in lower and "customer_id" in self._provided_info:
+            return f"My customer ID is {self._provided_info['customer_id']}."
+        if "email" in lower:
+            return f"My email is {self._customer_id.lower()}@example.com."
+        if "order id" in lower and "order_id" in self._provided_info:
+            return f"The order ID is {self._provided_info['order_id']}."
+        return "Sure, what do you need to know?"
+
+    def _generate_generic_response(self) -> str:
+        responses = [
+            "OK, what's the next step?",
+            "Alright, please go ahead.",
+            "Got it. What else do you need?",
+        ]
+        return self._rng.choice(responses)

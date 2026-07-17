@@ -1,0 +1,95 @@
+experiment:
+  seed: 42
+  num_rounds: 1
+  domain: retail
+
+features:
+  use_world_model: false
+  use_ema_distillation: false
+  use_verified_corrections: false
+  use_multi_round: false
+
+world_model:
+  model_name_or_path: null
+  max_input_length: 2048
+  max_target_length: 256
+  learning_rate: 2.0e-5
+  epochs: 3
+  ema_momentum: 0.99
+  distill_weight: 0.0
+  distill_temperature: 2.0
+  business_weight: 1.0
+  belief_weight: 0.5
+  next_act_weight: 0.5
+
+policy:
+  model_name_or_path: null
+  learning_rate: 1.0e-4
+  epochs: 2
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  success_sample_weight: 1.0
+  correction_sample_weight: 1.0
+
+data:
+  train_split: train
+  validation_split: validation
+  test_split: test
+  schema_version: "1.0"
+
+rollout:
+  max_steps: 15
+  temperature: 0.7
+  top_p: 0.9
+
+task:
+  name: tau3_retail
+  domains:
+    - query_order
+    - cancel_order
+    - return_order
+
+tools:
+  verify_customer:
+    properties:
+      customer_id:
+        type: string
+    required:
+      - customer_id
+  query_order:
+    properties:
+      order_id:
+        type: string
+    required:
+      - order_id
+    business_preconditions:
+      identity_verified: true
+  cancel_order:
+    properties:
+      order_id:
+        type: string
+    required:
+      - order_id
+    business_preconditions:
+      identity_verified: true
+  check_return_eligibility:
+    properties:
+      order_id:
+        type: string
+    required:
+      - order_id
+    business_preconditions:
+      identity_verified: true
+  issue_refund:
+    properties:
+      order_id:
+        type: string
+      amount:
+        type: number
+    required:
+      - order_id
+    business_preconditions:
+      identity_verified: true
+
+sop_rules_path: integrations/tau3/sop_rules/retail.yaml

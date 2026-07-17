@@ -1,0 +1,11 @@
+{
+  "experiment": "WM-Verify-SFT (error=0.1)",
+  "total_episodes": 10,
+  "success_count": 6,
+  "success_rate": 0.6,
+  "json_valid_rate": 1.0,
+  "tool_error_count": 4,
+  "sop_error_count": 9,
+  "sft_success_samples": 6,
+  "sft_correction_samples": 4
+}
