@@ -192,6 +192,23 @@ class Tau3EnvironmentAdapter:
             raise ValueError(f"Snapshot {snapshot_id} not found.")
         self._db = copy.deepcopy(self._snapshot_stack[idx])
 
+    def export_state(self) -> dict[str, Any]:
+        return {
+            "db": copy.deepcopy(self._db),
+            "step_count": self._step_count,
+            "finished": self._finished,
+            "task_id": self._current_task_id,
+            "goal": self._current_goal,
+        }
+
+    def import_state(self, state: dict[str, Any]) -> None:
+        self._db = copy.deepcopy(state["db"])
+        self._step_count = state["step_count"]
+        self._finished = state["finished"]
+        self._current_task_id = state["task_id"]
+        self._current_goal = state["goal"]
+        self._snapshot_stack = []
+
     def _build_observation(self) -> str:
         return f"Task: {self._current_goal or 'N/A'}"
 

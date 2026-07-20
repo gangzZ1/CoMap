@@ -16,7 +16,7 @@ done
 
 cd "$PROJECT_ROOT"
 if [[ -n "$CONDA_ENV" ]]; then
-  conda run -n "$CONDA_ENV" python -m integrations.tau3.run_rollout "${ARGS[@]}"
+  conda run -n "$CONDA_ENV" python -m training.run_co_evolution "${ARGS[@]}"
 else
-  python -m integrations.tau3.run_rollout "${ARGS[@]}"
+  python -m training.run_co_evolution "${ARGS[@]}"
 fi
