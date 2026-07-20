@@ -1,0 +1,91 @@
+experiment:
+  name: mock_retail_wm_smoke
+  seed: 42
+  environment: mock_retail
+
+features:
+  use_world_model: true
+  use_ema_distillation: false
+  use_verified_corrections: true
+  use_multi_round: false
+
+world_model:
+  model_name_or_path: null
+  max_input_length: 2048
+  max_target_length: 256
+  learning_rate: 2.0e-5
+  epochs: 3
+  batch_size: 4
+  gradient_accumulation_steps: 8
+  ema_momentum: 0.99
+  distill_weight: 0.0
+  distill_temperature: 2.0
+
+policy:
+  model_name_or_path: null
+  learning_rate: 1.0e-4
+  epochs: 2
+  batch_size: 4
+  gradient_accumulation_steps: 4
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  success_sample_weight: 1.0
+  correction_sample_weight: 1.5
+
+data:
+  train_split: train
+  validation_split: validation
+  test_split: test
+  schema_version: "1.1"
+
+rollout:
+  max_steps: 10
+  temperature: 0.0
+  save_raw_model_output: true
+
+tools:
+  verify_customer:
+    type: object
+    properties:
+      customer_id:
+        type: string
+    required:
+      - customer_id
+  query_order:
+    type: object
+    properties:
+      order_id:
+        type: string
+    required:
+      - order_id
+  cancel_order:
+    type: object
+    properties:
+      order_id:
+        type: string
+    required:
+      - order_id
+  check_return_eligibility:
+    type: object
+    properties:
+      order_id:
+        type: string
+    required:
+      - order_id
+  issue_refund:
+    type: object
+    properties:
+      order_id:
+        type: string
+      amount:
+        type: number
+    required:
+      - order_id
+
+sop_rules_path: null
+
+verification:
+  require_tool_valid: true
+  require_sop_valid: true
+  require_no_severe_side_effects: true
