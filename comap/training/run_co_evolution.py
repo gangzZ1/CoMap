@@ -166,7 +166,7 @@ def rollout(
 
             visible_state_dict = agent_visible_state.model_dump() if hasattr(agent_visible_state, "model_dump") else agent_visible_state
             record = CustomerServiceStepRecord(
-                task_name="tau3_retail",
+                task_name="mock_retail",
                 task_id=task_id,
                 episode_id=task_id,
                 round_id=round_id,
@@ -575,7 +575,7 @@ def generate_comparison_table(all_round_metrics: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dry_run: bool = False) -> dict[str, Any]:
+def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dry_run: bool = False, resume_from_round: Optional[int] = None) -> dict[str, Any]:
     config = load_config(config_path)
     layout = ProjectLayout.discover(root=project_root)
     layout.ensure_directories()
@@ -606,24 +606,42 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
     if not use_multi_round:
         num_rounds = 1
 
-    output_dir = layout.outputs_root / "coevolution_run"
+    experiment_id = config.get("experiment", {}).get("name", "coevolution")
+    output_dir = layout.outputs_root / experiment_id
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    if dry_run:
+        print("[DRY RUN] Configuration check:")
+        print(f"  experiment_id: {experiment_id}")
+        print(f"  policy_model_path: {policy_model_path}")
+        print(f"  train_tasks: {len(train_tasks)}, val_tasks: {len(val_tasks)}, test_tasks: {len(test_tasks)}")
+        print(f"  num_rounds: {num_rounds}")
+        print(f"  features: {features}")
+        print(f"  output_dir: {output_dir}")
+        print("[DRY RUN] Check complete. No models loaded, no training performed.")
+        return {"dry_run": True, "experiment_id": experiment_id}
 
     import shutil
     shutil.copy2(config_path, output_dir / "config_snapshot.yaml")
 
-    # Base evaluation (round -1, before any training)
-    print("\n[Base] Loading base policy model and evaluating...")
+    start_round = 0
+    if resume_from_round is not None:
+        start_round = resume_from_round
+        prev_dir = output_dir / f"round_{start_round - 1}"
+        if not prev_dir.exists():
+            raise FileNotFoundError(f"Cannot resume: round {start_round - 1} checkpoint not found at {prev_dir}")
+        print(f"Resuming from round {start_round}")
+
     base_model, base_tokenizer = _load_policy_model(policy_model_path)
     base_eval_dir = output_dir / "base_eval"
-    base_metrics = _evaluate(base_model, base_tokenizer, env, test_tasks, config, policy_label="base", output_dir=base_eval_dir)
+    base_metrics = _evaluate(base_model, base_tokenizer, env, val_tasks, config, policy_label="base", output_dir=base_eval_dir)
     print(f"  Base: {base_metrics.get('success_count', 0)}/{base_metrics.get('num_episodes', 0)} success ({base_metrics.get('task_success_rate', base_metrics.get('success_rate', 0)):.1%})")
     write_json(base_metrics, output_dir / "base_metrics.json")
 
     all_round_metrics: list[dict[str, Any]] = []
     current_policy_ckpt = "base"
 
-    for round_id in range(num_rounds):
+    for round_id in range(start_round, num_rounds):
         print(f"\n{'=' * 60}")
         print(f"CO-EVOLUTION ROUND {round_id}")
         print(f"{'=' * 60}")
@@ -691,10 +709,17 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
 
             if round_id > 0:
                 prev_wm_dir = output_dir / f"round_{round_id - 1}" / "world_model_student"
-                if prev_wm_dir.exists():
+                if prev_wm_dir.exists() and (prev_wm_dir / "adapter_config.json").exists():
                     from peft import PeftModel as _PeftModel
-                    if use_wm_lora and (prev_wm_dir / "adapter_config.json").exists():
-                        wm_model = _PeftModel.from_pretrained(wm_model, str(prev_wm_dir))
+                    if use_wm_lora:
+                        base_only = AutoModelForCausalLM.from_pretrained(
+                            wm_model_path, trust_remote_code=True,
+                            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+                        )
+                        wm_model = _PeftModel.from_pretrained(base_only, str(prev_wm_dir), is_trainable=True)
+                        if torch.cuda.is_available():
+                            wm_model.cuda()
+                        print(f"  Loaded previous WM LoRA adapter from {prev_wm_dir}")
 
             if torch.cuda.is_available():
                 wm_model.cuda()
@@ -725,7 +750,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
                 distill_weight=distill_weight,
                 distill_temperature=wm_cfg.get("distill_temperature", 2.0),
                 learning_rate=wm_cfg.get("learning_rate", 2e-5),
-                epochs=wm_cfg.get("epochs", 3),
+                epochs=wm_cfg.get("epochs_per_round", wm_cfg.get("epochs", 1)),
                 batch_size=wm_cfg.get("batch_size", 4),
                 gradient_accumulation_steps=wm_cfg.get("gradient_accumulation_steps", 8),
                 seed=config.get("experiment", {}).get("seed", 42),
@@ -737,13 +762,13 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             print(f"  Using LoRA EMA: {wm_train_result.get('use_lora_ema', False)}")
 
             print(f"\n  [R{round_id}] Evaluating world model...")
-            test_rollout_dir = round_dir / "test_rollout"
-            test_records = rollout(model, tokenizer, env, test_tasks, config, round_id=round_id, policy_ckpt=current_policy_ckpt, output_dir=test_rollout_dir)
+            val_rollout_dir = round_dir / "val_rollout"
+            val_records = rollout(model, tokenizer, env, val_tasks, config, round_id=round_id, policy_ckpt=current_policy_ckpt, output_dir=val_rollout_dir)
             wm_eval_dir = round_dir / "wm_eval"
             wm_eval_result = evaluate_world_model(
                 model=wm_model,
                 tokenizer=wm_tokenizer,
-                test_records=test_records,
+                test_records=val_records,
                 env=env,
                 tool_schemas=tool_schemas,
                 output_dir=str(wm_eval_dir),
@@ -757,7 +782,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
         use_corrections = features.get("use_verified_corrections", True)
         wm_sft_label = "WM-assisted" if (use_world_model and wm_model is not None) else "rule-based"
         print(f"  Correction mode: {wm_sft_label}")
-        sft_records = build_sft_data(
+        sft_result = build_sft_data(
             train_records,
             use_verified_corrections=use_corrections,
             use_world_model=use_world_model and wm_model is not None,
@@ -767,6 +792,8 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             tool_schemas=tool_schemas,
             sop_rules_path=config.get("sop_rules_path"),
         )
+        sft_records = sft_result["sft_records"]
+        error_code_dist = sft_result["error_code_distribution"]
         success_samples = [r for r in sft_records if r.get("sample_type") == "success"]
         correction_samples = [r for r in sft_records if r.get("sample_type") == "correction"]
         wm_assisted_count = sum(1 for r in correction_samples if r.get("wm_prediction_in_correction") is not None)
@@ -780,8 +807,8 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             print(f"  [R{round_id}] WARNING: No SFT data generated. Skipping policy training.")
             round_metrics = {
                 "round_id": round_id,
-                "policy_metrics": _evaluate(model, tokenizer, env, test_tasks, config, policy_label=current_policy_ckpt, output_dir=round_dir / "eval"),
-                "sft_data_stats": {"total": 0, "success": 0, "correction": 0},
+                "policy_metrics": _evaluate(model, tokenizer, env, val_tasks, config, policy_label=current_policy_ckpt, output_dir=round_dir / "eval"),
+                "sft_data_stats": {"total": 0, "success": 0, "correction": 0, "error_code_distribution": error_code_dist},
                 "cost_metrics": compute_cost_metrics(num_trajectories=len(train_tasks)),
                 "features": features,
             }
@@ -817,7 +844,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
         print(f"  Trained policy saved to: {train_result['output_dir']}")
 
         # Evaluate trained policy
-        print(f"\n  [R{round_id}] Evaluating trained policy on test tasks...")
+        print(f"\n  [R{round_id}] Evaluating trained policy on validation tasks...")
         from peft import PeftModel
         import torch as _torch
 
@@ -830,7 +857,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
 
         verify_eval_dir = round_dir / "policy_eval"
         round_policy_metrics = _evaluate(
-            trained_model, trained_tokenizer, env, test_tasks, config,
+            trained_model, trained_tokenizer, env, val_tasks, config,
             policy_label=f"round_{round_id}", output_dir=verify_eval_dir,
         )
         print(f"  Round {round_id} policy: {round_policy_metrics.get('success_count', 0)}/{round_policy_metrics.get('num_episodes', 0)} success ({round_policy_metrics.get('task_success_rate', round_policy_metrics.get('success_rate', 0)):.1%})")
@@ -871,6 +898,21 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             round_metrics=round_metrics, config=config,
         )
 
+    # Final test evaluation (only once, after all rounds)
+    print(f"\n{'=' * 60}")
+    print("FINAL TEST EVALUATION")
+    print(f"{'=' * 60}")
+    last_round_dir = output_dir / f"round_{num_rounds - 1}"
+    final_test_metrics = None
+    if (last_round_dir / "policy" / "adapter_config.json").exists():
+        test_model, test_tokenizer = _load_round_checkpoint(
+            output_dir, num_rounds - 1, base_model_path=policy_model_path,
+        )
+        test_eval_dir = output_dir / "final_test_eval"
+        final_test_metrics = _evaluate(test_model, test_tokenizer, env, test_tasks, config, policy_label="final_test", output_dir=test_eval_dir)
+        print(f"  Final test: {final_test_metrics.get('success_count', 0)}/{final_test_metrics.get('num_episodes', 0)} success ({final_test_metrics.get('task_success_rate', 0):.1%})")
+        write_json(final_test_metrics, output_dir / "final_test_metrics.json")
+
     # Final summary
     final_policy_metrics = all_round_metrics[-1]["policy_metrics"] if all_round_metrics else base_metrics
 
@@ -881,8 +923,10 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
         "rounds": all_round_metrics,
         "aggregated": aggregated,
         "final_policy_metrics": final_policy_metrics,
+        "final_test_metrics": final_test_metrics,
         "features": features,
         "num_rounds_completed": len(all_round_metrics),
+        "experiment_id": experiment_id,
     }
     write_json(summary, output_dir / "summary.json")
 
@@ -907,7 +951,7 @@ def main() -> None:
     parser.add_argument("--resume-from-round", type=int, default=None, help="Resume from a specific round (requires existing checkpoint).")
     args = parser.parse_args()
 
-    result = run_co_evolution(args.config, project_root=args.project_root, dry_run=args.dry_run)
+    result = run_co_evolution(args.config, project_root=args.project_root, dry_run=args.dry_run, resume_from_round=args.resume_from_round)
     if result:
         rounds_completed = result.get("num_rounds_completed", 0)
         print(f"\nRounds completed: {rounds_completed}")

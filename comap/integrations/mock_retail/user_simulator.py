@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import random
 from typing import Any, Optional
 
@@ -69,6 +70,12 @@ class MockRetailUserSimulator:
         return self._generate_generic_response()
 
     def get_state(self) -> dict[str, Any]:
+        return self.export_state()
+
+    def load_state(self, state: dict[str, Any]) -> None:
+        self.import_state(state)
+
+    def export_state(self) -> dict[str, Any]:
         return {
             "intent": self._intent,
             "customer_id": self._customer_id,
@@ -76,12 +83,20 @@ class MockRetailUserSimulator:
             "turn_count": self._turn_count,
             "finished": self._finished,
             "satisfied": self._satisfied,
+            "max_turns": self._max_turns,
+            "provided_info": copy.deepcopy(self._provided_info),
+            "rng_state": self._rng.getstate(),
         }
 
-    def load_state(self, state: dict[str, Any]) -> None:
+    def import_state(self, state: dict[str, Any]) -> None:
         self._turn_count = state.get("turn_count", 0)
         self._finished = state.get("finished", False)
         self._satisfied = state.get("satisfied", False)
+        self._max_turns = state.get("max_turns", 10)
+        if "provided_info" in state:
+            self._provided_info = copy.deepcopy(state["provided_info"])
+        if "rng_state" in state:
+            self._rng.setstate(state["rng_state"])
 
     def _generate_initial_utterance(self) -> str:
         templates = {

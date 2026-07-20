@@ -1,0 +1,45 @@
+experiment:
+  name: ablation_no_verification_sft
+  seed: 42
+  num_rounds: 1
+
+features:
+  use_world_model: true
+  use_ema_distillation: true
+  use_verified_corrections: false
+  use_multi_round: false
+
+uncertainty_gate:
+  enabled: true
+  weights:
+    tool: 0.20
+    business: 0.30
+    belief: 0.20
+    next_user_act: 0.10
+    goal_progress: 0.20
+  low_threshold: 0.15
+  high_threshold: 0.35
+
+policy:
+  model_name_or_path: null
+  learning_rate: 1.0e-4
+  epochs: 2
+  batch_size: 4
+
+world_model:
+  model_name_or_path: null
+  learning_rate: 2.0e-5
+  epochs_per_round: 1
+  batch_size: 2
+  ema_momentum: 0.99
+  distill_weight: 0.1
+  distill_temperature: 2.0
+
+data:
+  train_split: train
+  validation_split: validation
+  test_split: test
+
+rollout:
+  max_steps: 15
+  temperature: 0.7

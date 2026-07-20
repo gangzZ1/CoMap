@@ -136,6 +136,20 @@ class MockRetailEnvironment:
     def get_agent_visible_state(self, customer_id: Optional[str] = None) -> dict[str, Any]:
         return self.get_visible_business_state(customer_id)
 
+    def get_visible_state(self, customer_id: Optional[str] = None) -> dict[str, Any]:
+        return self.get_visible_business_state(customer_id)
+
+    def get_full_state(self, customer_id: Optional[str] = None) -> BusinessState:
+        return self.get_full_business_state(customer_id)
+
+    def evaluate_outcome(self, task_id: str, goal_conditions: dict[str, Any], customer_id: str) -> "OutcomeVerificationResult":
+        from customer_service.schemas import OutcomeVerificationResult
+        from customer_service.verifiers import OutcomeVerifier
+        verifier = OutcomeVerifier()
+        verifier.register_task_goal(task_id, goal_conditions)
+        final_state = self.get_full_business_state(customer_id)
+        return verifier.verify(task_id, final_state)
+
     def execute_tool(self, action: AgentAction) -> ToolResult:
         if action.tool_call is None:
             return ToolResult(

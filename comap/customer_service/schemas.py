@@ -102,7 +102,7 @@ class CustomerServiceStepRecord:
     success: bool
     policy_ckpt: str
     schema_version: str = SCHEMA_VERSION
-    trajectory_source: str = "tau3_retail"
+    trajectory_source: str = "mock_retail"
     pred_business_state_after: Optional[dict[str, Any]] = None
     pred_belief_state_after: Optional[dict[str, Any]] = None
     wm_prediction: Optional[dict[str, Any]] = None
