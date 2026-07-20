@@ -1,0 +1,25 @@
+experiment:
+  name: baseline_policy
+  seed: 42
+  num_rounds: 1
+
+features:
+  use_world_model: false
+  use_ema_distillation: false
+  use_verified_corrections: false
+  use_multi_round: false
+
+policy:
+  model_name_or_path: null
+  learning_rate: 1.0e-4
+  epochs: 2
+  batch_size: 4
+
+data:
+  train_split: train
+  validation_split: validation
+  test_split: test
+
+rollout:
+  max_steps: 15
+  temperature: 0.7
