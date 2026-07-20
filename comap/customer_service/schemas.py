@@ -105,11 +105,16 @@ class CustomerServiceStepRecord:
     trajectory_source: str = "tau3_retail"
     pred_business_state_after: Optional[dict[str, Any]] = None
     pred_belief_state_after: Optional[dict[str, Any]] = None
+    wm_prediction: Optional[dict[str, Any]] = None
     tool_verification: Optional[dict[str, Any]] = None
     sop_verification: Optional[dict[str, Any]] = None
     outcome_verification: Optional[dict[str, Any]] = None
     correction_action: Optional[dict[str, Any]] = None
     correction_verified: Optional[bool] = None
+    raw_model_output: Optional[str] = None
+    parse_success: bool = True
+    parse_error: Optional[str] = None
+    agent_visible_business_state: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

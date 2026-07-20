@@ -6,10 +6,30 @@ from pathlib import Path
 from typing import Any, Optional
 
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torch.optim import AdamW
 
 from common import ProjectLayout, read_jsonl, write_json
+
+
+def weighted_causal_lm_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    sample_weights: torch.Tensor,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    shift_logits = logits[..., :-1, :].contiguous()
+    shift_labels = labels[..., 1:].contiguous()
+    vocab_size = shift_logits.shape[-1]
+    flat_logits = shift_logits.reshape(-1, vocab_size)
+    flat_labels = shift_labels.reshape(-1)
+    per_token_ce = F.cross_entropy(flat_logits, flat_labels, reduction="none", ignore_index=ignore_index)
+    per_token_ce = per_token_ce.view(shift_labels.shape)
+    mask = shift_labels.ne(ignore_index).float()
+    per_sample_loss = (per_token_ce * mask).sum(dim=-1) / mask.sum(dim=-1).clamp(min=1)
+    weighted = per_sample_loss * sample_weights
+    return weighted.mean()
 
 
 class PolicySFTDataset(Dataset):
@@ -34,9 +54,21 @@ class PolicySFTDataset(Dataset):
             if example is not None:
                 self.examples.append(example)
 
+    _rejected_count: int = 0
+
     def _encode(self, record: dict[str, Any]) -> Optional[dict[str, Any]]:
         prompt = self._build_prompt(record)
-        target = json.dumps(record.get("agent_action") or record.get("correction_action", {}), sort_keys=True, ensure_ascii=False)
+        sample_type = record.get("sample_type")
+        if sample_type == "correction":
+            target_action = record.get("correction_action")
+        else:
+            target_action = record.get("agent_action")
+
+        if not target_action:
+            PolicySFTDataset._rejected_count += 1
+            return None
+
+        target = json.dumps(target_action, sort_keys=True, ensure_ascii=False)
 
         prompt_ids = self.tokenizer.encode(prompt, add_special_tokens=False, truncation=True, max_length=self.max_input_length)
         target_ids = self.tokenizer.encode(target, add_special_tokens=False, truncation=True, max_length=self.max_output_length)
@@ -49,7 +81,7 @@ class PolicySFTDataset(Dataset):
         attention_mask = [1] * len(input_ids)
         labels = [-100] * len(prompt_ids) + target_ids
 
-        is_correction = record.get("correction_action") is not None
+        is_correction = sample_type == "correction"
         weight = self.correction_weight if is_correction else self.success_weight
 
         if len(input_ids) == 0:
@@ -150,27 +182,23 @@ def train_policy_sft(
         num_batches = 0
         optimizer.zero_grad()
 
-        for batch in train_loader:
+        for step_idx, batch in enumerate(train_loader):
             input_ids = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
             labels = batch["labels"].to(device)
             weights = batch["sample_weight"].to(device)
 
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
-            loss = outputs.loss
-
-            per_sample_loss = loss.expand(weights.shape[0]) * weights
-            weighted_loss = per_sample_loss.mean()
-
+            outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+            weighted_loss = weighted_causal_lm_loss(outputs.logits, labels, weights)
             weighted_loss = weighted_loss / gradient_accumulation_steps
             weighted_loss.backward()
 
-            if (num_batches + 1) % gradient_accumulation_steps == 0:
+            if (step_idx + 1) % gradient_accumulation_steps == 0 or step_idx == len(train_loader) - 1:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
                 optimizer.zero_grad()
 
-            total_loss += loss.item()
+            total_loss += weighted_loss.item() * gradient_accumulation_steps
             num_batches += 1
 
         avg_train_loss = total_loss / max(num_batches, 1)
@@ -183,8 +211,9 @@ def train_policy_sft(
                 input_ids = batch["input_ids"].to(device)
                 attention_mask = batch["attention_mask"].to(device)
                 labels = batch["labels"].to(device)
-                outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
-                val_loss += outputs.loss.item()
+                weights = batch["sample_weight"].to(device)
+                outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+                val_loss += weighted_causal_lm_loss(outputs.logits, labels, weights).item()
                 val_batches += 1
 
         avg_val_loss = val_loss / max(val_batches, 1)

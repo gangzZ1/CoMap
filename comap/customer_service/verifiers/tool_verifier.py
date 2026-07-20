@@ -64,7 +64,10 @@ class ToolVerifier:
         if visible_business_state is not None:
             preconditions = schema.get("business_preconditions", {})
             for field_name, expected_value in preconditions.items():
-                actual_value = getattr(visible_business_state, field_name, None)
+                if isinstance(visible_business_state, dict):
+                    actual_value = visible_business_state.get(field_name)
+                else:
+                    actual_value = getattr(visible_business_state, field_name, None)
                 if isinstance(expected_value, list):
                     if actual_value not in expected_value:
                         error_codes.append("PRECONDITION_VIOLATION")

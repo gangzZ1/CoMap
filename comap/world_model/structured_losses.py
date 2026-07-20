@@ -12,10 +12,15 @@ def masked_cross_entropy(
     labels: torch.Tensor,
     ignore_index: int = -100,
 ) -> torch.Tensor:
-    vocab_size = logits.shape[-1]
+    shift_logits = logits[..., :-1, :].contiguous()
+    shift_labels = labels[..., 1:].contiguous()
+    vocab_size = shift_logits.shape[-1]
+    mask = shift_labels.ne(ignore_index)
+    if not torch.any(mask):
+        return logits.new_zeros(())
     return F.cross_entropy(
-        logits.reshape(-1, vocab_size),
-        labels.reshape(-1),
+        shift_logits.reshape(-1, vocab_size),
+        shift_labels.reshape(-1),
         ignore_index=ignore_index,
     )
 
@@ -52,9 +57,6 @@ def compute_structured_loss(
     labels: torch.Tensor,
     *,
     teacher_logits: torch.Tensor | None = None,
-    business_weight: float = 1.0,
-    belief_weight: float = 0.5,
-    next_act_weight: float = 0.5,
     distill_weight: float = 0.1,
     distill_temperature: float = 2.0,
     ignore_index: int = -100,
@@ -63,12 +65,9 @@ def compute_structured_loss(
 
     result: dict[str, torch.Tensor] = {
         "loss_hard": l_hard,
-        "loss_business": l_hard * business_weight,
-        "loss_belief": l_hard * belief_weight,
-        "loss_next_act": l_hard * next_act_weight,
     }
 
-    l_total = business_weight * l_hard + belief_weight * l_hard * 0.5 + next_act_weight * l_hard * 0.5
+    l_total = l_hard
 
     if teacher_logits is not None and distill_weight > 0:
         l_kd = masked_kl_distillation(

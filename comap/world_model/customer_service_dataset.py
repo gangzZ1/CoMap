@@ -112,10 +112,15 @@ class CustomerServiceWorldModelDataset(Dataset):
                 self.examples.append(example)
 
     def _encode_record(self, record: dict[str, Any]) -> Optional[dict[str, torch.Tensor]]:
+        visible_state = record.get("agent_visible_business_state")
+        if visible_state is None:
+            full_state = record.get("business_state_before", {})
+            visible_state = {k: v for k, v in full_state.items() if k != "return_eligible"}
+
         prompt = build_world_model_prompt(
             goal=record.get("goal", ""),
             dialogue_history=record.get("dialogue_history", []),
-            business_state_before=record.get("business_state_before", {}),
+            business_state_before=visible_state,
             belief_state_before=record.get("belief_state_before", {}),
             candidate_action=record.get("agent_action", {}),
             available_tools=record.get("available_tools", {}),

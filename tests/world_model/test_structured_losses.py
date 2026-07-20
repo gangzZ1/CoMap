@@ -55,6 +55,9 @@ class TestComputeStructuredLoss:
         assert "loss_total" in result
         assert "loss_hard" in result
         assert result["loss_kd"].item() == 0.0
+        assert "loss_business" not in result
+        assert "loss_belief" not in result
+        assert "loss_next_act" not in result
 
     def test_with_teacher(self):
         logits = torch.randn(1, 5, 10)
