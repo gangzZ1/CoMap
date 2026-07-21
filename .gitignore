@@ -12,3 +12,9 @@ wandb/
 *.pth
 *.safetensors
 demo_outputs/
+*任务书*.md
+p10_fail.txt
+push*.txt
+test_gap.txt
+test_result.txt
+test_output_rollout/
