@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
+import pickle
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any
+
+
+def encode_rng_state(state) -> str:
+    return base64.b64encode(pickle.dumps(state)).decode("ascii")
+
+
+def decode_rng_state(value: str):
+    return pickle.loads(base64.b64decode(value))
 
 
 @dataclass
@@ -33,7 +43,6 @@ class ReplaySnapshot:
             "user_simulator_state": self.user_simulator_state,
             "belief_state": self.belief_state,
             "dialogue_history": self.dialogue_history,
-            "rng_state": self.rng_state,
         }, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
@@ -76,19 +85,51 @@ class ReplaySnapshot:
     @staticmethod
     def _capture_rng_state() -> dict[str, Any]:
         import random
-        return {
-            "python_rng": random.getstate(),
+        rng_state: dict[str, Any] = {
+            "python_rng": encode_rng_state(random.getstate()),
         }
+        try:
+            import numpy as np
+            rng_state["numpy_rng"] = encode_rng_state(np.random.get_state())
+        except ImportError:
+            pass
+        try:
+            import torch
+            rng_state["torch_cpu_rng"] = encode_rng_state(torch.random.get_rng_state())
+            if torch.cuda.is_available():
+                rng_state["torch_cuda_rng"] = encode_rng_state(torch.cuda.get_rng_state())
+        except ImportError:
+            pass
+        return rng_state
 
     @staticmethod
     def _restore_rng_state(rng_state: dict[str, Any]) -> None:
         import random
         if "python_rng" in rng_state:
-            random.setstate(rng_state["python_rng"])
+            random.setstate(decode_rng_state(rng_state["python_rng"]))
+        if "numpy_rng" in rng_state:
+            try:
+                import numpy as np
+                np.random.set_state(decode_rng_state(rng_state["numpy_rng"]))
+            except ImportError:
+                pass
+        if "torch_cpu_rng" in rng_state:
+            try:
+                import torch
+                torch.random.set_rng_state(decode_rng_state(rng_state["torch_cpu_rng"]))
+            except ImportError:
+                pass
+        if "torch_cuda_rng" in rng_state:
+            try:
+                import torch
+                torch.cuda.set_rng_state(decode_rng_state(rng_state["torch_cuda_rng"]))
+            except ImportError:
+                pass
 
     def restore(self, env, user_simulator) -> dict[str, Any]:
         env.import_state(copy.deepcopy(self.environment_state))
-        user_simulator.import_state(copy.deepcopy(self.user_simulator_state))
+        if user_simulator is not None:
+            user_simulator.import_state(copy.deepcopy(self.user_simulator_state))
         self._restore_rng_state(self.rng_state)
         return copy.deepcopy(self.belief_state)
 

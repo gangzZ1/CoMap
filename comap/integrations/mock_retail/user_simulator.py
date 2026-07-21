@@ -96,7 +96,10 @@ class MockRetailUserSimulator:
         if "provided_info" in state:
             self._provided_info = copy.deepcopy(state["provided_info"])
         if "rng_state" in state:
-            self._rng.setstate(state["rng_state"])
+            rng_st = state["rng_state"]
+            if isinstance(rng_st, list):
+                rng_st = (rng_st[0], tuple(rng_st[1]), rng_st[2])
+            self._rng.setstate(rng_st)
 
     def _generate_initial_utterance(self) -> str:
         templates = {

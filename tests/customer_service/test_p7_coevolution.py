@@ -114,7 +114,7 @@ class TestRoundCheckpointSaveLoad:
             round_metrics={"round_id": 0},
         )
 
-        assert (round_dir / "world_model_ema_teacher.pt").exists()
+        assert (round_dir / "world_model_ema" / "ema_teacher.pt").exists()
         assert (round_dir / "world_model_student").exists()
 
     def test_multiple_rounds_sequential(self, tmp_path):

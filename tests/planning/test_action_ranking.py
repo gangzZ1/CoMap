@@ -63,30 +63,29 @@ class TestRankCandidates:
 
 
 class TestSelectBestAction:
-    def test_returns_safe_clarification_when_all_rejected(self):
+    def test_returns_none_when_all_rejected(self):
         c = _make_candidate("bad", parse_valid=False)
         ranked = rank_candidates([c])
         result = select_best_action(ranked)
-        assert result["strategy"] == "safe_clarification"
-        assert result["tool_call"] is None
+        assert result is None
 
     def test_returns_accept_action_first(self):
         c = _make_candidate("good")
         gates = {"good": GateDecision(decision="accept_prediction", disagreement=DisagreementComponents())}
         ranked = rank_candidates([c], gate_decisions=gates)
         result = select_best_action(ranked)
-        assert result["strategy"] == "ask_for_info"
+        assert result.candidate.action["strategy"] == "ask_for_info"
 
     def test_returns_replay_action_if_no_accept(self):
         c = _make_candidate("replay_c")
         gates = {"replay_c": GateDecision(decision="require_replay", disagreement=DisagreementComponents())}
         ranked = rank_candidates([c], gate_decisions=gates)
         result = select_best_action(ranked)
-        assert result["strategy"] == "ask_for_info"
+        assert result.candidate.action["strategy"] == "ask_for_info"
 
-    def test_empty_ranked_returns_safe_clarification(self):
+    def test_empty_ranked_returns_none(self):
         result = select_best_action([])
-        assert result["strategy"] == "safe_clarification"
+        assert result is None
 
     def test_invalid_tool_name_rejected(self):
         c = _make_candidate("bad_tool", action={"strategy": "x", "tool_call": {"name": "", "arguments": {}}, "response": "hi"})

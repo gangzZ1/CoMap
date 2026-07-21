@@ -237,7 +237,8 @@ def main() -> None:
 
     tasks = all_tasks.get(args.split, all_tasks.get("train", []))
 
-    env = MockRetailEnvironment()
+    from customer_service.interfaces import build_environment
+    env = build_environment(config.get("environment", {"type": "mock_retail"}))
     records = rollout_rule_based(env, tasks, config, output_dir=args.output_dir)
     print(f"Collected {len(records)} step records from {len(tasks)} tasks ({args.split} split)")
 

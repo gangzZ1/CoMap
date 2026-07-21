@@ -93,11 +93,15 @@ def _execute_complete_turn(
     tool_verification = tool_verifier.verify(action, visible_business_state=visible_state).model_dump()
     sop_verification = sop_verifier.verify(action, business_state=BusinessState(**business_state_before)).model_dump()
 
-    user_response = user_simulator.respond(
-        action.response,
-        tool_result=tool_result if action.tool_call else None,
-    )
-    next_user_act = user_simulator.intent if not user_simulator.is_finished else "end_dialogue"
+    if user_simulator is not None:
+        user_response = user_simulator.respond(
+            action.response,
+            tool_result=tool_result if action.tool_call else None,
+        )
+        next_user_act = user_simulator.intent if not user_simulator.is_finished else "end_dialogue"
+    else:
+        user_response = None
+        next_user_act = "unknown"
 
     outcome_verification = {"task_success": False, "goal_progress": 0.0, "satisfied_conditions": [], "remaining_conditions": [], "side_effects": []}
     goal_progress = 0.0

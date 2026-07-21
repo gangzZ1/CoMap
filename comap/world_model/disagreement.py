@@ -148,6 +148,7 @@ def predict_student_and_ema(
     ema_teacher=None,
 ) -> tuple[WorldModelPrediction, WorldModelPrediction]:
     from world_model.customer_service_inference import world_model_predict
+    from world_model.ema import LoRAEMATeacher
 
     student_result = world_model_predict(
         world_model, tokenizer,
@@ -165,18 +166,36 @@ def predict_student_and_ema(
 
     ema_pred = WorldModelPrediction()
     if ema_teacher is not None:
-        ema_result = world_model_predict(
-            ema_teacher, tokenizer,
-            goal=state.get("goal", ""),
-            dialogue_history=state.get("dialogue_history", []),
-            visible_business_state=state.get("visible_business_state", {}),
-            belief_state=state.get("belief_state", {}),
-            candidate_action=candidate_action,
-            available_tools=state.get("available_tools", {}),
-            max_new_tokens=256,
-            temperature=0.0,
-        )
-        ema_pred = _inference_to_prediction(ema_result)
+        if isinstance(ema_teacher, LoRAEMATeacher):
+            ema_teacher._apply_ema_state()
+            try:
+                ema_result = world_model_predict(
+                    world_model, tokenizer,
+                    goal=state.get("goal", ""),
+                    dialogue_history=state.get("dialogue_history", []),
+                    visible_business_state=state.get("visible_business_state", {}),
+                    belief_state=state.get("belief_state", {}),
+                    candidate_action=candidate_action,
+                    available_tools=state.get("available_tools", {}),
+                    max_new_tokens=256,
+                    temperature=0.0,
+                )
+                ema_pred = _inference_to_prediction(ema_result)
+            finally:
+                ema_teacher._apply_student_state()
+        else:
+            ema_result = world_model_predict(
+                ema_teacher, tokenizer,
+                goal=state.get("goal", ""),
+                dialogue_history=state.get("dialogue_history", []),
+                visible_business_state=state.get("visible_business_state", {}),
+                belief_state=state.get("belief_state", {}),
+                candidate_action=candidate_action,
+                available_tools=state.get("available_tools", {}),
+                max_new_tokens=256,
+                temperature=0.0,
+            )
+            ema_pred = _inference_to_prediction(ema_result)
 
     return student_pred, ema_pred
 
@@ -190,7 +209,7 @@ def _inference_to_prediction(inference_result) -> WorldModelPrediction:
             belief_transition=p.belief_transition if hasattr(p, "belief_transition") else {},
             next_user_act=p.next_user_act if hasattr(p, "next_user_act") else "unknown",
             goal_progress=float(p.goal_progress) if hasattr(p, "goal_progress") else 0.0,
-            terminal_success_probability=0.0,
-            business_risk=0.0,
+            terminal_success_probability=float(p.terminal_success_probability) if hasattr(p, "terminal_success_probability") else 0.0,
+            business_risk=float(p.business_risk) if hasattr(p, "business_risk") else 0.0,
         )
     return WorldModelPrediction()

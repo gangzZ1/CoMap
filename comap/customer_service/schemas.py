@@ -115,6 +115,16 @@ class CustomerServiceStepRecord:
     parse_success: bool = True
     parse_error: Optional[str] = None
     agent_visible_business_state: Optional[dict[str, Any]] = None
+    transition_source: str = "rollout"
+    environment_verified: bool = True
+    sample_weight: float = 1.0
+    snapshot_id: Optional[str] = None
+    state_hash_before: Optional[str] = None
+    snapshot_path: Optional[str] = None
+    candidate_actions: list[dict[str, Any]] = field(default_factory=list)
+    planning_trace: Optional[dict[str, Any]] = None
+    selected_candidate_id: Optional[str] = None
+    selection_source: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

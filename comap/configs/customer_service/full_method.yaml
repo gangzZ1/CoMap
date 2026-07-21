@@ -51,7 +51,7 @@ world_model:
   ema_momentum: 0.99
   distill_weight: 0.1
   distill_temperature: 2.0
-  consistency_weight: 0.2
+  consistency_verification_weight: 0.2
 
 replay:
   min_reward_gain: 0.01

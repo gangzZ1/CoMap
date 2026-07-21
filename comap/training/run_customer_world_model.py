@@ -54,6 +54,7 @@ def train_world_model(
     ema_momentum: float = 0.99,
     distill_weight: float = 0.1,
     distill_temperature: float = 2.0,
+    consistency_verification_weight: float = 0.0,
     learning_rate: float = 2e-5,
     epochs: int = 3,
     batch_size: int = 4,
@@ -104,8 +105,9 @@ def train_world_model(
         start_epoch = trainer_state.epoch
         print(f"  Resumed from epoch {start_epoch}, global_step {trainer_state.global_step}")
 
+    end_epoch = start_epoch + epochs
     metrics_log = []
-    for epoch in range(start_epoch, epochs):
+    for epoch in range(start_epoch, end_epoch):
         model.train()
         total_loss = 0.0
         total_loss_hard = 0.0
@@ -125,8 +127,9 @@ def train_world_model(
             if distill_weight > 0:
                 with torch.no_grad():
                     if use_lora_ema:
-                        teacher_model = ema.get_teacher_model()
-                        teacher_outputs = teacher_model(input_ids=input_ids, attention_mask=attention_mask)
+                        ema._apply_ema_state()
+                        teacher_outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+                        ema._apply_student_state()
                     else:
                         teacher_outputs = ema.teacher(input_ids=input_ids, attention_mask=attention_mask)
                     teacher_logits = teacher_outputs.logits
@@ -183,6 +186,11 @@ def train_world_model(
         "final_metrics": metrics_log[-1] if metrics_log else {},
         "trainer_state": trainer_state.to_dict(),
         "use_lora_ema": use_lora_ema,
+        "ema_checkpoint_info": {
+            "ema_teacher_path": str(output_path / "ema_teacher_lora.pt") if use_lora_ema else str(output_path / "ema_teacher.pt"),
+            "ema_adapter_dir": str(output_path / "ema_teacher_adapter") if use_lora_ema else None,
+            "ema_momentum": ema_momentum,
+        },
     }
 
 

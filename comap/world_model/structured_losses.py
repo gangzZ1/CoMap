@@ -59,6 +59,8 @@ def compute_structured_loss(
     teacher_logits: torch.Tensor | None = None,
     distill_weight: float = 0.1,
     distill_temperature: float = 2.0,
+    consistency_verification_weight: float = 0.0,
+    consistency_loss: float | None = None,
     ignore_index: int = -100,
 ) -> dict[str, torch.Tensor]:
     l_hard = masked_cross_entropy(logits, labels, ignore_index=ignore_index)
@@ -79,6 +81,13 @@ def compute_structured_loss(
         l_total = l_total + distill_weight * l_kd
     else:
         result["loss_kd"] = torch.tensor(0.0, device=logits.device)
+
+    if consistency_loss is not None and consistency_verification_weight > 0:
+        l_cons = torch.tensor(consistency_loss, device=logits.device, dtype=logits.dtype)
+        result["loss_consistency_verification"] = l_cons
+        l_total = l_total + consistency_verification_weight * l_cons
+    else:
+        result["loss_consistency"] = torch.tensor(0.0, device=logits.device)
 
     result["loss_total"] = l_total
     return result

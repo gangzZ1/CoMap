@@ -77,61 +77,69 @@ class TestLoRAEMATeacher:
         adapter = FakeAdapter(base, lora_a, lora_b)
         return FakePeftModel(base, adapter)
 
-    def test_initial_params_equal(self):
+    def test_initial_ema_state_equal(self):
         model = self._make_peft_model()
         ema = LoRAEMATeacher(model, momentum=0.99)
-        for tp, sp in zip(ema.teacher.parameters(), model.parameters()):
-            assert torch.equal(tp.data, sp.data)
+        for name, tensor in ema.ema_state.items():
+            student_param = dict(model.named_parameters())[name]
+            assert torch.equal(tensor, student_param.data)
 
     def test_one_step_update(self):
         model = self._make_peft_model()
         ema = LoRAEMATeacher(model, momentum=0.99)
-        old_params = {n: p.clone() for n, p in model.named_parameters()}
+        old_ema = {k: v.clone() for k, v in ema.ema_state.items()}
 
         with torch.no_grad():
-            for p in model.parameters():
-                p.add_(torch.ones_like(p))
+            for name, p in model.named_parameters():
+                if name in ema.ema_state:
+                    p.add_(torch.ones_like(p))
 
         ema.update()
-        for tp, (name, old_p) in zip(ema.teacher.parameters(), old_params.items()):
-            expected = 0.99 * old_p + 0.01 * (old_p + 1)
-            assert torch.allclose(tp.data, expected, atol=1e-6)
+        for name, ema_val in ema.ema_state.items():
+            old_val = old_ema[name]
+            student_val = dict(model.named_parameters())[name].data
+            expected = 0.99 * old_val + 0.01 * student_val
+            assert torch.allclose(ema_val, expected, atol=1e-6)
 
-    def test_teacher_no_grad(self):
+    def test_ema_params_no_grad(self):
         model = self._make_peft_model()
         ema = LoRAEMATeacher(model, momentum=0.99)
-        for p in ema.teacher.parameters():
-            assert p.requires_grad is False
+        for tensor in ema.ema_state.values():
+            assert not tensor.requires_grad
 
-    def test_teacher_eval_mode(self):
+    def test_get_teacher_model(self):
         model = self._make_peft_model()
         ema = LoRAEMATeacher(model, momentum=0.99)
-        assert not ema.teacher.training
+        teacher = ema.get_teacher_model()
+        assert teacher is model
 
     def test_momentum_zero(self):
         model = self._make_peft_model()
         ema = LoRAEMATeacher(model, momentum=0.0)
 
         with torch.no_grad():
-            for p in model.parameters():
-                p.add_(torch.ones_like(p))
+            for name, p in model.named_parameters():
+                if name in ema.ema_state:
+                    p.add_(torch.ones_like(p))
         ema.update()
 
-        for tp, sp in zip(ema.teacher.parameters(), model.parameters()):
-            assert torch.equal(tp.data, sp.data)
+        for name, ema_val in ema.ema_state.items():
+            student_val = dict(model.named_parameters())[name].data
+            assert torch.equal(ema_val, student_val)
 
     def test_momentum_one(self):
         model = self._make_peft_model()
         ema = LoRAEMATeacher(model, momentum=1.0)
 
-        old_params = {n: p.clone() for n, p in model.named_parameters()}
+        old_ema = {k: v.clone() for k, v in ema.ema_state.items()}
         with torch.no_grad():
-            for p in model.parameters():
-                p.add_(torch.ones_like(p))
+            for name, p in model.named_parameters():
+                if name in ema.ema_state:
+                    p.add_(torch.ones_like(p))
         ema.update()
 
-        for tp, (name, old_p) in zip(ema.teacher.parameters(), old_params.items()):
-            assert torch.equal(tp.data, old_p)
+        for name, ema_val in ema.ema_state.items():
+            assert torch.equal(ema_val, old_ema[name])
 
     def test_invalid_momentum(self):
         model = self._make_peft_model()
@@ -143,8 +151,9 @@ class TestLoRAEMATeacher:
         ema = LoRAEMATeacher(model, momentum=0.99)
 
         with torch.no_grad():
-            for p in model.parameters():
-                p.add_(torch.ones_like(p))
+            for name, p in model.named_parameters():
+                if name in ema.ema_state:
+                    p.add_(torch.ones_like(p))
         ema.update()
 
         save_path = tmp_path / "ema_lora.pt"
@@ -152,16 +161,9 @@ class TestLoRAEMATeacher:
         assert save_path.exists()
 
         ema2 = LoRAEMATeacher.from_checkpoint(model, save_path)
-        for tp1, tp2 in zip(ema.teacher.parameters(), ema2.teacher.parameters()):
-            assert torch.equal(tp1.data, tp2.data)
+        for k in ema.ema_state:
+            assert torch.equal(ema.ema_state[k], ema2.ema_state[k])
         assert ema2.momentum == ema.momentum
-
-    def test_get_teacher_model(self):
-        model = self._make_peft_model()
-        ema = LoRAEMATeacher(model, momentum=0.99)
-        teacher = ema.get_teacher_model()
-        assert teacher is ema.teacher
-        assert not teacher.training
 
     def test_non_peft_model_raises(self):
         model = SimpleModel()

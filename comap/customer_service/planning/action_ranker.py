@@ -121,15 +121,11 @@ def rank_candidates(
     return accept + replay + reject
 
 
-def select_best_action(ranked: list[RankedCandidate]) -> Optional[dict[str, Any]]:
+def select_best_action(ranked: list[RankedCandidate]) -> Optional[RankedCandidate]:
     for r in ranked:
         if r.gate_decision == "accept_prediction" and r.candidate.parse_valid:
-            return r.candidate.action
+            return r
     for r in ranked:
         if r.gate_decision == "require_replay" and r.candidate.parse_valid:
-            return r.candidate.action
-    return {
-        "strategy": "safe_clarification",
-        "tool_call": None,
-        "response": "I need to verify some information before proceeding. Could you please confirm your request?",
-    }
+            return r
+    return None

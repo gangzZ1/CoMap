@@ -170,7 +170,7 @@ class TestSFTOnlyMode:
                 "business_state_before": {"identity_verified": False, "customer_id": "C001"},
                 "belief_state_before": {"intent": "cancel_order"},
                 "agent_visible_business_state": {"identity_verified": False, "customer_id": "C001"},
-                "tool_verification": {"passed": False, "error_codes": ["PRECONDITION_VIOLATION"], "details": []},
+                "tool_verification": {"passed": True, "error_codes": [], "details": []},
                 "sop_verification": {"passed": True, "error_codes": [], "details": []},
                 "success": True, "done": True, "reward": 1.0,
             },

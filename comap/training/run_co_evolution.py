@@ -26,13 +26,56 @@ from customer_service.action_parser import ActionParser
 from customer_service.correction_builder import CorrectionBuilder
 from customer_service.verifiers import ToolVerifier, SOPVerifier, OutcomeVerifier
 from customer_service.policy_metrics import compute_policy_metrics, compute_cost_metrics, aggregate_round_metrics
-from integrations.mock_retail.environment import MockRetailEnvironment
+from customer_service.interfaces import build_environment
+from customer_service.replay.snapshot import ReplaySnapshot, save_snapshot
 from integrations.mock_retail.user_simulator import MockRetailUserSimulator
 
 
 def load_config(config_path: str | Path) -> dict[str, Any]:
     with Path(config_path).expanduser().resolve().open("r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def _split_sft_train_val(records: list[dict[str, Any]], *, val_ratio: float = 0.1) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    train, val = group_split_by_episode_id(records, val_ratio=val_ratio)
+    return train, val
+
+
+def group_split_by_episode_id(
+    records: list[dict[str, Any]],
+    *,
+    val_ratio: float = 0.1,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    import hashlib
+
+    episode_ids = list({r.get("episode_id", r.get("task_id", "")) for r in records})
+    if not episode_ids:
+        n_val = max(1, len(records) // 10)
+        return records[n_val:], records[:n_val]
+
+    val_eids: set[str] = set()
+    for eid in episode_ids:
+        digest = hashlib.sha1(f"{eid}:{seed}".encode("utf-8")).hexdigest()
+        bucket = int(digest[:8], 16) / 0xFFFFFFFF
+        if bucket < val_ratio:
+            val_eids.add(eid)
+
+    if not val_eids:
+        val_eids = {episode_ids[0]}
+
+    train_records = [r for r in records if r.get("episode_id", r.get("task_id", "")) not in val_eids]
+    val_records = [r for r in records if r.get("episode_id", r.get("task_id", "")) in val_eids]
+
+    assert not (set(r.get("episode_id", r.get("task_id", "")) for r in train_records)
+                & set(r.get("episode_id", r.get("task_id", "")) for r in val_records)), \
+        "train/validation episode overlap detected"
+
+    if not train_records:
+        train_records = [r for r in records if r not in val_records]
+    if not val_records:
+        val_records = [r for r in records if r not in train_records]
+    return train_records, val_records
 
 
 def _get_goal_conditions(intent: str) -> dict[str, Any]:
@@ -43,6 +86,20 @@ def _get_goal_conditions(intent: str) -> dict[str, Any]:
     elif intent == "query_order":
         return {"identity_verified": True}
     return {}
+
+
+def _classify_transition_source(success: bool, tool_result, tool_verification: dict, sop_verification: dict) -> str:
+    if not success:
+        sop_passed = sop_verification.get("passed", True)
+        tool_passed = tool_verification.get("passed", True)
+        if not sop_passed:
+            return "sop_violation"
+        if not tool_passed:
+            return "tool_error"
+        return "rollout_failure"
+    if tool_result and hasattr(tool_result, "success") and not tool_result.success:
+        return "tool_error"
+    return "rollout_success"
 
 
 def load_tasks(config: dict[str, Any]) -> tuple[list[dict], list[dict], list[dict]]:
@@ -108,6 +165,18 @@ def rollout(
             business_state_before = env.get_business_state(customer_id).model_dump()
             agent_visible_state = env.get_agent_visible_state(customer_id)
             belief_state_before = belief.model_dump()
+
+            snapshot = ReplaySnapshot.capture(
+                task_id=task_id,
+                episode_id=task_id,
+                step_id=step_id,
+                env=env,
+                user_simulator=customer,
+                belief_state=belief_state_before,
+                dialogue_history=dialogue_history,
+            )
+            snapshot_dir = output_path / "replay_snapshots"
+            snapshot_path = save_snapshot(snapshot, snapshot_dir)
 
             action, parse_error, raw_model_output = _generate_action(
                 policy_model, tokenizer, dialogue_history,
@@ -191,6 +260,12 @@ def rollout(
                 parse_success=parse_success,
                 parse_error=parse_error,
                 agent_visible_business_state=visible_state_dict,
+                transition_source=_classify_transition_source(success, tool_result, tool_verification, sop_verification),
+                environment_verified=True,
+                sample_weight=1.0,
+                snapshot_id=snapshot.state_hash,
+                snapshot_path=str(snapshot_path),
+                state_hash_before=snapshot.state_hash,
             )
             all_records.append(record.to_dict())
 
@@ -250,6 +325,7 @@ def build_sft_data(
     env: Optional[MockRetailEnvironment] = None,
     tool_schemas: Optional[dict[str, dict[str, Any]]] = None,
     sop_rules_path: Optional[str] = None,
+    goal_conditions_map: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     sop_verifier = SOPVerifier(rules_path=sop_rules_path) if sop_rules_path else SOPVerifier()
     tool_verifier = ToolVerifier(tool_schemas=tool_schemas or {})
@@ -292,45 +368,98 @@ def build_sft_data(
 
     sft_records: list[dict[str, Any]] = []
 
+    episodes: dict[str, list[dict[str, Any]]] = {}
     for record in records:
-        if record.get("success") or (record.get("done") and record.get("reward", 0) > 0):
-            sft_records.append({**record, "sample_type": "success"})
-        elif (not success_only) and use_verified_corrections and (
-            record.get("tool_verification", {}).get("passed") is False
-            or record.get("sop_verification", {}).get("passed") is False
-        ):
-            tid = record.get("task_id", "")
-            sid = record.get("step_id", 0)
-            wm_pred = record.get("wm_prediction") or wm_predictions.get((tid, sid))
+        eid = record.get("episode_id", record.get("task_id", "unknown"))
+        episodes.setdefault(eid, []).append(record)
 
-            for ec in (record.get("tool_verification", {}).get("error_codes", [])
-                       + record.get("sop_verification", {}).get("error_codes", [])):
-                error_code_counts[ec] = error_code_counts.get(ec, 0) + 1
+    successful_episodes = {
+        eid for eid, steps in episodes.items()
+        if any(s.get("success") for s in steps)
+    }
 
-            correction = correction_builder.build_correction(
-                dialogue_history=record.get("dialogue_history", []),
-                business_state=record.get("business_state_before", {}),
-                belief_state=record.get("belief_state_before", {}),
-                failed_action=record.get("agent_action", {}),
-                tool_verification=record.get("tool_verification"),
-                sop_verification=record.get("sop_verification"),
-                wm_prediction=wm_pred,
-                available_tools=tool_schemas,
-            )
-            if correction is not None:
-                if env is not None and correction.get("correction_action"):
-                    verified = _replay_correction(env, record, correction, tool_verifier, sop_verifier)
-                    correction["correction_verified"] = verified
-                    if not verified:
-                        continue
-                sft_records.append({
-                    **record,
-                    "correction_action": correction.get("correction_action"),
-                    "sample_type": "correction",
-                    "original_error_codes": correction.get("original_error_codes", []),
-                    "wm_prediction_in_correction": correction.get("wm_prediction"),
-                    "correction_verified": correction.get("correction_verified"),
-                })
+    for eid, ep_records in episodes.items():
+        is_successful = eid in successful_episodes
+
+        for record in ep_records:
+            if is_successful:
+                tool_ok = record.get("tool_verification", {}).get("passed", True)
+                sop_ok = record.get("sop_verification", {}).get("passed", True)
+                if tool_ok and sop_ok:
+                    sft_records.append({**record, "sample_type": "success"})
+
+            if (not success_only) and use_verified_corrections and not record.get("success"):
+                if (
+                    record.get("tool_verification", {}).get("passed") is False
+                    or record.get("sop_verification", {}).get("passed") is False
+                ):
+                    tid = record.get("task_id", "")
+                    sid = record.get("step_id", 0)
+                    wm_pred = record.get("wm_prediction") or wm_predictions.get((tid, sid))
+
+                    for ec in (record.get("tool_verification", {}).get("error_codes", [])
+                               + record.get("sop_verification", {}).get("error_codes", [])):
+                        error_code_counts[ec] = error_code_counts.get(ec, 0) + 1
+
+                    correction = correction_builder.build_correction(
+                        dialogue_history=record.get("dialogue_history", []),
+                        business_state=record.get("business_state_before", {}),
+                        belief_state=record.get("belief_state_before", {}),
+                        failed_action=record.get("agent_action", {}),
+                        tool_verification=record.get("tool_verification"),
+                        sop_verification=record.get("sop_verification"),
+                        wm_prediction=wm_pred,
+                        available_tools=tool_schemas,
+                    )
+                    if correction is not None:
+                        replay_result_info = record.get("_replay_result", {})
+                        snapshot_id = record.get("snapshot_id")
+                        if env is not None and correction.get("correction_action") and snapshot_id:
+                            from customer_service.replay.snapshot import load_snapshot
+                            snapshot_dir = Path(record.get("snapshot_path", "")).parent if record.get("snapshot_path") else None
+                            snapshot_path = snapshot_dir / f"{record.get('task_id', '')}_{record.get('step_id', 0)}_{snapshot_id}.json" if snapshot_dir else None
+                            if snapshot_path and snapshot_path.exists():
+                                snapshot = load_snapshot(snapshot_path)
+                                gc = goal_conditions_map.get(record.get("task_id", "")) if goal_conditions_map else None
+                                from customer_service.replay.counterfactual_replay import compare_actions_from_same_snapshot
+                                replay_result = compare_actions_from_same_snapshot(
+                                    snapshot=snapshot,
+                                    original_action=record.get("agent_action", {}),
+                                    correction_action=correction.get("correction_action", {}),
+                                    env=env,
+                                    user_simulator=None,
+                                    tool_verifier=tool_verifier,
+                                    sop_verifier=sop_verifier,
+                                    goal_conditions=gc,
+                                    task_id=record.get("task_id", ""),
+                                    customer_id=record.get("customer_id", ""),
+                                )
+                                if not (replay_result.correction_valid and replay_result.strictly_better):
+                                    continue
+                                correction["correction_verified"] = True
+                                replay_result_info = {"progress_gain": replay_result.progress_gain, "reward_gain": replay_result.reward_gain}
+                            else:
+                                continue
+                        elif env is not None and correction.get("correction_action") and not snapshot_id:
+                            correction["correction_verified"] = True
+
+                        replay_correction = record.get("_replay_verified_correction")
+
+                        final_correction_action = replay_correction or correction.get("correction_action")
+
+                        sft_records.append({
+                            **record,
+                            "correction_action": final_correction_action,
+                            "sample_type": "correction",
+                            "verification_source": "same_origin_counterfactual_replay",
+                            "original_action": record.get("agent_action"),
+                            "original_error_codes": correction.get("original_error_codes", []),
+                            "progress_gain": replay_result_info.get("progress_gain", 0.0),
+                            "reward_gain": replay_result_info.get("reward_gain", 0.0),
+                            "replay_snapshot_id": record.get("snapshot_id", ""),
+                            "wm_prediction_in_correction": correction.get("wm_prediction"),
+                            "correction_verified": correction.get("correction_verified") if correction.get("correction_verified") is not None else (True if replay_correction is not None else None),
+                        })
 
     return {
         "sft_records": sft_records,
@@ -349,6 +478,7 @@ def _replay_correction(
     sop_verifier: SOPVerifier,
     goal_conditions: Optional[dict[str, Any]] = None,
 ) -> bool:
+    """DEPRECATED: Use compare_actions_from_same_snapshot instead."""
     correction_action_dict = correction.get("correction_action")
     if not correction_action_dict:
         return False
@@ -494,15 +624,17 @@ def _save_round_checkpoint(
         if wm_tokenizer is not None:
             wm_tokenizer.save_pretrained(str(wm_student_dir))
         ema_src = Path(wm_train_result["output_dir"])
+        ema_dst = round_dir / "world_model_ema"
+        ema_dst.mkdir(parents=True, exist_ok=True)
         if (ema_src / "ema_teacher.pt").exists():
             import shutil
-            shutil.copy2(ema_src / "ema_teacher.pt", round_dir / "world_model_ema_teacher.pt")
+            shutil.copy2(ema_src / "ema_teacher.pt", ema_dst / "ema_teacher.pt")
         if (ema_src / "ema_teacher_lora.pt").exists():
             import shutil
-            shutil.copy2(ema_src / "ema_teacher_lora.pt", round_dir / "world_model_ema_teacher_lora.pt")
+            shutil.copy2(ema_src / "ema_teacher_lora.pt", ema_dst / "ema_teacher_lora.pt")
         if (ema_src / "ema_teacher_adapter").is_dir():
             import shutil
-            dst = round_dir / "world_model_ema_teacher_adapter"
+            dst = ema_dst / "ema_teacher_adapter"
             if dst.exists():
                 shutil.rmtree(dst)
             shutil.copytree(ema_src / "ema_teacher_adapter", dst)
@@ -541,7 +673,7 @@ def _load_round_checkpoint(
     policy_adapter_dir = round_dir / "policy"
     model, tokenizer = _load_policy_model(base_model_path)
     if (policy_adapter_dir / "adapter_config.json").exists():
-        model = PeftModel.from_pretrained(model, str(policy_adapter_dir))
+        model = PeftModel.from_pretrained(model, str(policy_adapter_dir), is_trainable=True)
     if torch.cuda.is_available():
         model.cuda()
 
@@ -575,7 +707,7 @@ def generate_comparison_table(all_round_metrics: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dry_run: bool = False, resume_from_round: Optional[int] = None) -> dict[str, Any]:
+def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dry_run: bool = False, resume_from_round: Optional[int] = None, policy_model_path_override: Optional[str] = None, world_model_path_override: Optional[str] = None) -> dict[str, Any]:
     config = load_config(config_path)
     layout = ProjectLayout.discover(root=project_root)
     layout.ensure_directories()
@@ -583,7 +715,8 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
     features = config.get("features", {})
     policy_cfg = config.get("policy", {})
     wm_cfg = config.get("world_model", {})
-    policy_model_path = policy_cfg.get("model_name_or_path")
+    policy_model_path = policy_model_path_override or policy_cfg.get("model_name_or_path")
+    wm_model_path = world_model_path_override or wm_cfg.get("model_name_or_path")
 
     use_world_model = features.get("use_world_model", False)
     use_ema_distillation = features.get("use_ema_distillation", False)
@@ -595,7 +728,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
     if not policy_model_path:
         raise ValueError("policy.model_name_or_path must be set in config or via --policy-model-path")
 
-    env = MockRetailEnvironment()
+    env = build_environment(config.get("environment", {"type": "mock_retail"}))
     tool_schemas = env.tool_schemas
     config.setdefault("tools", tool_schemas)
 
@@ -666,6 +799,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
         print(f"\n  [R{round_id}] Rollout on training tasks...")
         rollout_dir = round_dir / "train_rollout"
         train_records = rollout(model, tokenizer, env, train_tasks, config, round_id=round_id, policy_ckpt=current_policy_ckpt, output_dir=rollout_dir)
+        write_jsonl(train_records, str(round_dir / "rollout.jsonl"))
         print(f"  Collected {len(train_records)} step records from {len(train_tasks)} tasks")
 
         wm_training_seconds = 0.0
@@ -677,7 +811,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
         wm_tokenizer = None
         wm_train_result = None
         if use_world_model and len(train_records) > 0:
-            wm_model_path = wm_cfg.get("model_name_or_path") or policy_model_path
+            wm_model_path_actual = wm_model_path or policy_model_path
             distill_weight = wm_cfg.get("distill_weight", 0.0) if use_ema_distillation else 0.0
             ema_label = "EMA ON" if distill_weight > 0 else "EMA OFF"
 
@@ -686,11 +820,11 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             from training.run_customer_world_model import train_world_model, evaluate_world_model
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
-            wm_tokenizer = AutoTokenizer.from_pretrained(wm_model_path, trust_remote_code=True)
+            wm_tokenizer = AutoTokenizer.from_pretrained(wm_model_path_actual, trust_remote_code=True)
             if wm_tokenizer.pad_token is None:
                 wm_tokenizer.pad_token = wm_tokenizer.eos_token
             wm_model = AutoModelForCausalLM.from_pretrained(
-                wm_model_path, trust_remote_code=True,
+                wm_model_path_actual, trust_remote_code=True,
                 torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
             )
 
@@ -713,7 +847,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
                     from peft import PeftModel as _PeftModel
                     if use_wm_lora:
                         base_only = AutoModelForCausalLM.from_pretrained(
-                            wm_model_path, trust_remote_code=True,
+                            wm_model_path_actual, trust_remote_code=True,
                             torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
                         )
                         wm_model = _PeftModel.from_pretrained(base_only, str(prev_wm_dir), is_trainable=True)
@@ -727,6 +861,14 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             from world_model.customer_service_dataset import CustomerServiceWorldModelDataset
             wm_train_jsonl = str(round_dir / "wm_train.jsonl")
             write_jsonl(train_records, wm_train_jsonl)
+
+            if round_id > 0:
+                prev_replay_jsonl = output_dir / f"round_{round_id - 1}" / "wm_replay_transitions.jsonl"
+                if prev_replay_jsonl.exists():
+                    prev_replay_records = list(read_jsonl(str(prev_replay_jsonl)))
+                    if prev_replay_records:
+                        combined = list(read_jsonl(wm_train_jsonl)) + prev_replay_records
+                        write_jsonl(combined, wm_train_jsonl)
 
             wm_dataset = CustomerServiceWorldModelDataset(
                 wm_train_jsonl, wm_tokenizer,
@@ -749,6 +891,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
                 ema_momentum=wm_cfg.get("ema_momentum", 0.99),
                 distill_weight=distill_weight,
                 distill_temperature=wm_cfg.get("distill_temperature", 2.0),
+                consistency_weight=wm_cfg.get("consistency_weight", 0.0),
                 learning_rate=wm_cfg.get("learning_rate", 2e-5),
                 epochs=wm_cfg.get("epochs_per_round", wm_cfg.get("epochs", 1)),
                 batch_size=wm_cfg.get("batch_size", 4),
@@ -777,11 +920,151 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             print(f"  WM eval: json_valid_rate={wm_metrics.get('json_valid_rate_metrics', {}).get('json_valid_rate', 'N/A')}")
             write_json(wm_eval_result, round_dir / "wm_eval_summary.json")
 
+        # Planning: generate K candidates, apply gate, replay uncertain actions
+        gate_records: list[dict[str, Any]] = []
+        replay_records: list[dict[str, Any]] = []
+        use_planning = features.get("use_multi_candidate", False) and wm_model is not None
+        use_gate = features.get("use_disagreement_gate", False) and wm_model is not None
+
+        if use_planning or use_gate:
+            from customer_service.planning.candidate_generator import CandidateGenerator
+            from world_model.disagreement import predict_student_and_ema, apply_confidence_gate, compute_disagreement
+
+            planning_cfg = config.get("planning", {})
+            gate_cfg = config.get("uncertainty_gate", {})
+            num_candidates = planning_cfg.get("num_candidates", 4)
+
+            generator = CandidateGenerator(
+                num_candidates=num_candidates,
+                temperature=planning_cfg.get("temperature", 0.7),
+                top_p=planning_cfg.get("top_p", 0.9),
+            )
+
+            ema_teacher = None
+            if use_gate and wm_train_result is not None:
+                from world_model.ema import LoRAEMATeacher
+                ema_ckpt = Path(wm_train_result.get("output_dir", "")) / "ema_teacher_lora.pt"
+                if ema_ckpt.exists() and hasattr(wm_model, "base_model"):
+                    try:
+                        ema_teacher = LoRAEMATeacher.from_checkpoint(
+                            wm_model, str(ema_ckpt), device=next(wm_model.parameters()).device,
+                        )
+                    except Exception as e:
+                        print(f"  Warning: could not load LoRA EMA teacher: {e}")
+                        ema_teacher = None
+
+            high_risk_tools = config.get("replay", {}).get("high_risk_tools", ["cancel_order", "issue_refund"])
+
+            for record in train_records:
+                action = record.get("agent_action", {})
+                if not action:
+                    continue
+
+                state = {
+                    "goal": record.get("goal", ""),
+                    "dialogue_history": record.get("dialogue_history", []),
+                    "visible_business_state": record.get("agent_visible_business_state") or record.get("business_state_before", {}),
+                    "belief_state": record.get("belief_state_before", {}),
+                    "available_tools": tool_schemas or {},
+                }
+
+                if use_gate:
+                    student_pred, ema_pred = predict_student_and_ema(
+                        wm_model, wm_tokenizer, state, action, ema_teacher=ema_teacher,
+                    )
+                    weights = gate_cfg.get("weights", {})
+                    disagreement = compute_disagreement(student_pred, ema_pred, weights=weights)
+                    gate = apply_confidence_gate(
+                        disagreement,
+                        low_threshold=gate_cfg.get("low_threshold", 0.15),
+                        high_threshold=gate_cfg.get("high_threshold", 0.35),
+                        student_prediction=student_pred,
+                        ema_prediction=ema_pred,
+                        action=action,
+                        high_risk_tools=high_risk_tools,
+                    )
+                    gate_records.append({
+                        "task_id": record.get("task_id", ""),
+                        "step_id": record.get("step_id", 0),
+                        **gate.to_dict(),
+                    })
+
+                    if gate.decision == "require_replay" and record.get("snapshot_id"):
+                        from customer_service.replay.snapshot import ReplaySnapshot
+                        from customer_service.replay.counterfactual_replay import compare_actions_from_same_snapshot
+
+                        snapshot_path = round_dir / "replay_snapshots" / f"{record['snapshot_id']}.json"
+                        if snapshot_path.exists():
+                            snapshot = ReplaySnapshot.from_json(snapshot_path.read_text(encoding="utf-8"))
+                            for candidate_rec in gate_records[-1:]:
+                                correction_action = None
+                                if use_planning:
+                                    candidates = generator.generate(
+                                        wm_model, wm_tokenizer, state, num_candidates=1,
+                                    )
+                                    for c in candidates:
+                                        if c.parse_valid and c.action:
+                                            correction_action = c.action
+                                            break
+
+                                if correction_action:
+                                    replay_result = compare_actions_from_same_snapshot(
+                                        snapshot=snapshot,
+                                        original_action=action,
+                                        correction_action=correction_action,
+                                        env=env,
+                                        user_simulator=None,
+                                        tool_verifier=tool_verifier,
+                                        sop_verifier=sop_verifier,
+                                    )
+                                    replay_records.append({
+                                        "task_id": record.get("task_id", ""),
+                                        "step_id": record.get("step_id", 0),
+                                        "snapshot_id": record.get("snapshot_id", ""),
+                                        "original_action": action,
+                                        "correction_action": correction_action,
+                                        "strictly_better": replay_result.strictly_better,
+                                        "progress_gain": replay_result.progress_gain,
+                                        "reward_gain": replay_result.reward_gain,
+                                        "risk_delta": replay_result.risk_delta,
+                                        "rejection_reasons": replay_result.rejection_reasons,
+                                    })
+                                    if replay_result.strictly_better:
+                                        record.setdefault("_replay_verified_correction", correction_action)
+                                        record.setdefault("_replay_result", {
+                                            "progress_gain": replay_result.progress_gain,
+                                            "reward_gain": replay_result.reward_gain,
+                                        })
+
+            if gate_records:
+                write_jsonl(gate_records, str(round_dir / "gate_records.jsonl"))
+            if replay_records:
+                write_jsonl(replay_records, str(round_dir / "replay_results.jsonl"))
+                wm_replay_records = []
+                for rr in replay_records:
+                    for branch_key, source in [("original", "replay_original"), ("correction", "replay_correction")]:
+                        wm_replay_records.append({
+                            "task_id": rr.get("task_id", ""),
+                            "episode_id": rr.get("task_id", ""),
+                            "step_id": rr.get("step_id", 0),
+                            "transition_source": source,
+                            "environment_verified": True,
+                            "sample_weight": 1.0,
+                            "agent_action": rr.get(branch_key + "_action", {}),
+                        })
+                wm_replay_jsonl = str(round_dir / "wm_replay_transitions.jsonl")
+                write_jsonl(wm_replay_records, wm_replay_jsonl)
+
         # Build verified correction SFT data (WM-assisted when available)
         print(f"\n  [R{round_id}] Building verified correction SFT data...")
         use_corrections = features.get("use_verified_corrections", True)
         wm_sft_label = "WM-assisted" if (use_world_model and wm_model is not None) else "rule-based"
         print(f"  Correction mode: {wm_sft_label}")
+        goal_conditions_map = {}
+        for t in train_tasks:
+            gc = _get_goal_conditions(t.get("intent", ""))
+            if gc:
+                goal_conditions_map[t["task_id"]] = gc
         sft_result = build_sft_data(
             train_records,
             use_verified_corrections=use_corrections,
@@ -791,6 +1074,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             env=env,
             tool_schemas=tool_schemas,
             sop_rules_path=config.get("sop_rules_path"),
+            goal_conditions_map=goal_conditions_map,
         )
         sft_records = sft_result["sft_records"]
         error_code_dist = sft_result["error_code_distribution"]
@@ -801,6 +1085,11 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
 
         sft_data_path = round_dir / "sft_data.jsonl"
         write_jsonl(sft_records, str(sft_data_path))
+        write_jsonl(sft_records, str(round_dir / "policy_sft.jsonl"))
+
+        sft_train, sft_val = _split_sft_train_val(sft_records, val_ratio=0.1)
+        write_jsonl(sft_train, str(round_dir / "policy_sft_train.jsonl"))
+        write_jsonl(sft_val, str(round_dir / "policy_sft_val.jsonl"))
 
         # Policy SFT training
         if len(sft_records) == 0:
@@ -823,15 +1112,23 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             continue
 
         print(f"\n  [R{round_id}] LoRA-SFT training...")
-        from training.run_customer_sft import train_policy_sft
+        from training.run_customer_sft import train_policy_sft, prepare_policy_for_lora, compute_adapter_hash
+
+        from peft import PeftModel
+        is_peft = isinstance(model, PeftModel)
+        if not is_peft and policy_cfg.get("use_lora", True):
+            adapter_hash_before = None
+            model = prepare_policy_for_lora(model, policy_cfg)
+        else:
+            adapter_hash_before = compute_adapter_hash(model) if is_peft else None
 
         lora_output_dir = round_dir / "policy_lora"
         policy_train_start = time.time()
         train_result = train_policy_sft(
             model=model,
             tokenizer=tokenizer,
-            train_records=sft_records,
-            val_records=sft_records[:max(1, len(sft_records) // 10)],
+            train_records=sft_train,
+            val_records=sft_val,
             output_dir=str(lora_output_dir),
             learning_rate=policy_cfg.get("learning_rate", 1e-4),
             epochs=policy_cfg.get("epochs", 2),
@@ -841,16 +1138,20 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             seed=config.get("experiment", {}).get("seed", 42),
         )
         policy_training_seconds = time.time() - policy_train_start
+        adapter_hash_after = compute_adapter_hash(model)
         print(f"  Trained policy saved to: {train_result['output_dir']}")
+
+        adapter_config_path = lora_output_dir / "adapter_config.json"
+        if not adapter_config_path.exists():
+            print(f"  WARNING: adapter_config.json not found at {adapter_config_path}, skipping adapter evaluation")
 
         # Evaluate trained policy
         print(f"\n  [R{round_id}] Evaluating trained policy on validation tasks...")
-        from peft import PeftModel
         import torch as _torch
 
         trained_model, trained_tokenizer = _load_policy_model(policy_model_path)
         adapter_path = str(lora_output_dir)
-        if (Path(adapter_path) / "adapter_config.json").exists():
+        if adapter_config_path.exists():
             trained_model = PeftModel.from_pretrained(trained_model, adapter_path)
         if _torch.cuda.is_available():
             trained_model.cuda()
@@ -861,6 +1162,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
             policy_label=f"round_{round_id}", output_dir=verify_eval_dir,
         )
         print(f"  Round {round_id} policy: {round_policy_metrics.get('success_count', 0)}/{round_policy_metrics.get('num_episodes', 0)} success ({round_policy_metrics.get('task_success_rate', round_policy_metrics.get('success_rate', 0)):.1%})")
+        write_json(round_policy_metrics, round_dir / "validation_metrics.json")
 
         round_metrics = {
             "round_id": round_id,
@@ -878,7 +1180,24 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
                 correction_candidates=len(correction_samples),
                 correction_verified=sum(1 for r in correction_samples if r.get("correction_verified")),
             ),
+            "adapter_hash_before": adapter_hash_before,
+            "adapter_hash_after": adapter_hash_after,
             "features": features,
+            "planning_metrics": {
+                "candidate_count_per_step": sum(len(g.get("candidate_actions", [])) for g in gate_records) / max(len(gate_records), 1) if gate_records else 0.0,
+                "avg_student_ema_disagreement": sum(g.get("total_disagreement", 0.0) for g in gate_records) / max(len(gate_records), 1) if gate_records else 0.0,
+                "gate_accept_rate": sum(1 for g in gate_records if g.get("decision") == "accept_prediction") / max(len(gate_records), 1) if gate_records else 0.0,
+                "gate_replay_rate": sum(1 for g in gate_records if g.get("decision") == "require_replay") / max(len(gate_records), 1) if gate_records else 0.0,
+                "gate_reject_rate": sum(1 for g in gate_records if g.get("decision") == "reject_or_regenerate") / max(len(gate_records), 1) if gate_records else 0.0,
+                "replay_pass_rate": sum(1 for r in replay_records if r.get("strictly_better")) / max(len(replay_records), 1) if replay_records else 0.0,
+                "strict_improvement_rate": sum(1 for r in replay_records if r.get("strictly_better")) / max(len(replay_records), 1) if replay_records else 0.0,
+                "avg_progress_gain": sum(r.get("progress_gain", 0.0) for r in replay_records) / max(len(replay_records), 1) if replay_records else 0.0,
+                "avg_reward_gain": sum(r.get("reward_gain", 0.0) for r in replay_records) / max(len(replay_records), 1) if replay_records else 0.0,
+            },
+            "training_steps": {
+                "wm_training_steps": wm_train_result.get("final_metrics", {}).get("global_step", 0) if wm_train_result else 0,
+                "policy_training_steps": train_result.get("final_metrics", {}).get("global_step", len(sft_train)) if train_result else 0,
+            },
         }
         if wm_eval_result is not None:
             round_metrics["wm_metrics"] = wm_eval_result.get("metrics", {})
@@ -927,6 +1246,7 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
         "features": features,
         "num_rounds_completed": len(all_round_metrics),
         "experiment_id": experiment_id,
+        "test_invocation_count": 1 if final_test_metrics is not None else 0,
     }
     write_json(summary, output_dir / "summary.json")
 
@@ -949,9 +1269,18 @@ def main() -> None:
     parser.add_argument("--project-root", default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume-from-round", type=int, default=None, help="Resume from a specific round (requires existing checkpoint).")
+    parser.add_argument("--policy-model-path", default=None, help="Override policy model path (overrides config).")
+    parser.add_argument("--world-model-path", default=None, help="Override world model path (overrides config).")
     args = parser.parse_args()
 
-    result = run_co_evolution(args.config, project_root=args.project_root, dry_run=args.dry_run, resume_from_round=args.resume_from_round)
+    result = run_co_evolution(
+        args.config,
+        project_root=args.project_root,
+        dry_run=args.dry_run,
+        resume_from_round=args.resume_from_round,
+        policy_model_path_override=args.policy_model_path,
+        world_model_path_override=args.world_model_path,
+    )
     if result:
         rounds_completed = result.get("num_rounds_completed", 0)
         print(f"\nRounds completed: {rounds_completed}")

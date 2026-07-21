@@ -12,6 +12,9 @@ class WorldModelPrediction(BaseModel):
     business_delta: dict[str, Any] = {}
     belief_transition: dict[str, Any] = {}
     next_user_act: str = "unknown"
+    goal_progress: float = 0.0
+    terminal_success_probability: float = 0.0
+    business_risk: float = 0.0
 
 
 class WorldModelInferenceResult(BaseModel):
@@ -136,6 +139,9 @@ def _build_inference_prompt(
                 "unresolved_issues": [],
             },
             "next_user_act": "str",
+            "goal_progress": 0.0,
+            "terminal_success_probability": 0.0,
+            "business_risk": 0.0,
         },
         indent=2,
     )

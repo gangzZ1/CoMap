@@ -155,6 +155,9 @@ class CustomerServiceWorldModelDataset(Dataset):
             "input_ids": torch.tensor(input_ids, dtype=torch.long),
             "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
             "labels": torch.tensor(labels, dtype=torch.long),
+            "transition_source": record.get("transition_source", "rollout"),
+            "environment_verified": record.get("environment_verified", True),
+            "sample_weight": record.get("sample_weight", 1.0),
         }
 
     def __len__(self) -> int:

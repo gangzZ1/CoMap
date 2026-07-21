@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Optional
@@ -11,6 +12,30 @@ from torch.utils.data import DataLoader, Dataset
 from torch.optim import AdamW
 
 from common import ProjectLayout, read_jsonl, write_json
+
+
+def prepare_policy_for_lora(model, policy_cfg: dict[str, Any]):
+    from peft import PeftModel, LoraConfig, get_peft_model
+    if isinstance(model, PeftModel):
+        return model
+    lora_config = LoraConfig(
+        r=policy_cfg.get("lora_rank", 16),
+        lora_alpha=policy_cfg.get("lora_alpha", 32),
+        lora_dropout=policy_cfg.get("lora_dropout", 0.05),
+        target_modules=policy_cfg.get("lora_target_modules", ["q_proj", "v_proj"]),
+        task_type="CAUSAL_LM",
+    )
+    return get_peft_model(model, lora_config)
+
+
+def compute_adapter_hash(model) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    for name, param in sorted(model.named_parameters()):
+        if param.requires_grad:
+            h.update(name.encode())
+            h.update(param.data.cpu().numpy().tobytes())
+    return h.hexdigest()[:16]
 
 
 def weighted_causal_lm_loss(
@@ -275,7 +300,22 @@ def main() -> None:
         print("peft not available, training full model.")
 
     train_records = list(read_jsonl(args.train_jsonl))
-    val_records = list(read_jsonl(args.val_jsonl)) if args.val_jsonl else train_records[:max(1, len(train_records) // 10)]
+    if args.val_jsonl:
+        val_records = list(read_jsonl(args.val_jsonl))
+    else:
+        episode_ids = list({r.get("episode_id", r.get("task_id", "")) for r in train_records})
+        val_eids: set[str] = set()
+        for eid in episode_ids:
+            digest = hashlib.sha1(eid.encode("utf-8")).hexdigest()
+            bucket = int(digest[:8], 16) / 0xFFFFFFFF
+            if bucket < 0.1:
+                val_eids.add(eid)
+        if not val_eids and episode_ids:
+            val_eids = {episode_ids[0]}
+        val_records = [r for r in train_records if r.get("episode_id", r.get("task_id", "")) in val_eids]
+        train_records = [r for r in train_records if r.get("episode_id", r.get("task_id", "")) not in val_eids]
+        if not val_records:
+            val_records = train_records[:max(1, len(train_records) // 10)]
 
     train_policy_sft(
         model=model,
