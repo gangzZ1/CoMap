@@ -6,7 +6,10 @@ import pytest
 from customer_service.correction_builder import CorrectionBuilder
 from customer_service.verifiers import ToolVerifier, SOPVerifier, OutcomeVerifier
 from customer_service.schemas import AgentAction, ToolCall
+from customer_service.replay.snapshot import ReplaySnapshot, save_snapshot
 from integrations.mock_retail.environment import MockRetailEnvironment
+from integrations.mock_retail.user_simulator import MockRetailUserSimulator
+from customer_service.belief_tracker import BeliefTracker
 from training.run_co_evolution import build_sft_data, _replay_correction
 
 
@@ -24,6 +27,31 @@ RETAIL_TOOLS = {
         "business_preconditions": {"identity_verified": True},
     },
 }
+
+
+def _make_env_snapshot(task_id="T_WM", customer_id="C001"):
+    env = MockRetailEnvironment()
+    task = {"task_id": task_id, "goal": "Cancel order", "intent": "cancel_order",
+            "customer_id": customer_id, "order_id": "A1024",
+            "initial_db": {customer_id: {"identity_verified": False, "order_id": "A1024",
+                           "order_status": "pending", "payment_status": "paid",
+                           "return_eligible": False, "return_status": "not_started",
+                           "refund_status": "not_started"}}}
+    env.reset(task_id, "Cancel order", task["initial_db"])
+    cust = MockRetailUserSimulator(intent="cancel_order", customer_id=customer_id, order_id="A1024")
+    user_utt = cust.reset()
+    dialogue = [{"role": "user", "content": user_utt}]
+    belief = BeliefTracker.compute_initial_belief("Cancel order", known_slots={"customer_id": customer_id, "order_id": "A1024"})
+    snap = ReplaySnapshot.capture(
+        task_id=task_id,
+        episode_id=task_id,
+        step_id=0,
+        env=env,
+        user_simulator=cust,
+        belief_state=belief.model_dump(),
+        dialogue_history=dialogue,
+    )
+    return env, cust, snap, dialogue, belief
 
 
 class TestWMPredictionInCorrection:
@@ -89,24 +117,29 @@ class TestWMPredictionInCorrection:
 
 class TestBuildSftDataWithWM:
     def test_sft_data_includes_wm_prediction_fields(self):
-        env = MockRetailEnvironment()
-        tool_schemas = env.tool_schemas
+        env, cust, snap, dialogue, belief = _make_env_snapshot()
+        import tempfile
+        snap_dir = tempfile.mkdtemp()
+        snap_path = save_snapshot(snap, snap_dir)
 
         records = [
             {
-                "task_id": "T1", "step_id": 0, "goal": "Cancel order",
-                "dialogue_history": [{"role": "user", "content": "Cancel A1"}],
+                "task_id": "T_WM", "episode_id": "T_WM", "step_id": 0, "goal": "Cancel order",
+                "dialogue_history": dialogue,
                 "agent_action": {
                     "strategy": "cancel",
-                    "tool_call": {"name": "cancel_order", "arguments": {"order_id": "A1"}},
+                    "tool_call": {"name": "cancel_order", "arguments": {"order_id": "A1024", "customer_id": "C001"}},
                     "response": "Cancelling",
                 },
-                "business_state_before": {"identity_verified": False, "customer_id": "C001", "order_id": "A1", "order_status": "pending"},
-                "belief_state_before": {"intent": "cancel_order", "known_slots": {}, "missing_slots": [], "commitment": "unknown", "unresolved_issues": []},
+                "business_state_before": env.get_business_state("C001").model_dump(),
+                "belief_state_before": belief.model_dump(),
                 "agent_visible_business_state": {"identity_verified": False, "customer_id": "C001"},
-                "tool_verification": {"passed": False, "error_codes": ["PRECONDITION_VIOLATION"], "details": ["cancel_order requires identity_verified=true"]},
-                "sop_verification": {"passed": True, "error_codes": [], "details": []},
+                "tool_verification": {"passed": False, "error_codes": ["PRECONDITION_VIOLATION"], "details": []},
+                "sop_verification": {"passed": False, "error_codes": ["SOP_PRECONDITION_NOT_MET"], "details": []},
                 "success": False, "done": False, "reward": 0.0,
+                "snapshot_id": snap.state_hash,
+                "snapshot_path": str(snap_path),
+                "customer_id": "C001",
             },
         ]
 
@@ -115,14 +148,15 @@ class TestBuildSftDataWithWM:
             use_verified_corrections=True,
             use_world_model=False,
             env=env,
-            tool_schemas=tool_schemas,
+            tool_schemas=env.tool_schemas,
+            goal_conditions_map={"T_WM": {"identity_verified": True}},
         )
 
         correction_samples = [r for r in sft["sft_records"] if r.get("sample_type") == "correction"]
         assert len(correction_samples) >= 1
         rec = correction_samples[0]
         assert "correction_action" in rec
-        assert rec.get("correction_verified") is True or rec.get("correction_verified") is None
+        assert rec.get("correction_verified") is True
 
     def test_wm_prediction_populated_in_records(self):
         env = MockRetailEnvironment()
@@ -160,24 +194,29 @@ class TestBuildSftDataWithWM:
 
 class TestWMVerifySFTvsVerifySFT:
     def test_verify_sft_no_wm_prediction(self):
-        env = MockRetailEnvironment()
-        tool_schemas = env.tool_schemas
+        env, cust, snap, dialogue, belief = _make_env_snapshot(task_id="T3")
+        import tempfile
+        snap_dir = tempfile.mkdtemp()
+        snap_path = save_snapshot(snap, snap_dir)
 
         records = [
             {
-                "task_id": "T3", "step_id": 0, "goal": "Cancel",
-                "dialogue_history": [],
+                "task_id": "T3", "episode_id": "T3", "step_id": 0, "goal": "Cancel",
+                "dialogue_history": dialogue,
                 "agent_action": {
                     "strategy": "cancel",
-                    "tool_call": {"name": "cancel_order", "arguments": {"order_id": "A1"}},
+                    "tool_call": {"name": "cancel_order", "arguments": {"order_id": "A1024", "customer_id": "C001"}},
                     "response": "Cancelling",
                 },
-                "business_state_before": {"identity_verified": False, "customer_id": "C001", "order_id": "A1", "order_status": "pending"},
-                "belief_state_before": {"intent": "cancel_order", "known_slots": {}, "missing_slots": [], "commitment": "unknown", "unresolved_issues": []},
+                "business_state_before": env.get_business_state("C001").model_dump(),
+                "belief_state_before": belief.model_dump(),
                 "agent_visible_business_state": {"identity_verified": False, "customer_id": "C001"},
                 "tool_verification": {"passed": False, "error_codes": ["PRECONDITION_VIOLATION"], "details": []},
-                "sop_verification": {"passed": True, "error_codes": [], "details": []},
+                "sop_verification": {"passed": False, "error_codes": ["SOP_PRECONDITION_NOT_MET"], "details": []},
                 "success": False, "done": False, "reward": 0.0,
+                "snapshot_id": snap.state_hash,
+                "snapshot_path": str(snap_path),
+                "customer_id": "C001",
             },
         ]
 
@@ -186,7 +225,8 @@ class TestWMVerifySFTvsVerifySFT:
             use_verified_corrections=True,
             use_world_model=False,
             env=env,
-            tool_schemas=tool_schemas,
+            tool_schemas=env.tool_schemas,
+            goal_conditions_map={"T3": {"identity_verified": True}},
         )
 
         corrections = [r for r in sft_no_wm["sft_records"] if r.get("sample_type") == "correction"]
@@ -194,26 +234,31 @@ class TestWMVerifySFTvsVerifySFT:
         assert corrections[0].get("wm_prediction_in_correction") is None
 
     def test_wm_verify_sft_includes_prediction(self):
-        env = MockRetailEnvironment()
-        tool_schemas = env.tool_schemas
+        env, cust, snap, dialogue, belief = _make_env_snapshot(task_id="T4")
+        import tempfile
+        snap_dir = tempfile.mkdtemp()
+        snap_path = save_snapshot(snap, snap_dir)
         wm_pred = {"tool_success": False, "business_delta": {}, "belief_transition": {}, "next_user_act": "confirm"}
 
         records = [
             {
-                "task_id": "T4", "step_id": 0, "goal": "Cancel",
-                "dialogue_history": [],
+                "task_id": "T4", "episode_id": "T4", "step_id": 0, "goal": "Cancel",
+                "dialogue_history": dialogue,
                 "agent_action": {
                     "strategy": "cancel",
-                    "tool_call": {"name": "cancel_order", "arguments": {"order_id": "A1"}},
+                    "tool_call": {"name": "cancel_order", "arguments": {"order_id": "A1024", "customer_id": "C001"}},
                     "response": "Cancelling",
                 },
-                "business_state_before": {"identity_verified": False, "customer_id": "C001", "order_id": "A1", "order_status": "pending"},
-                "belief_state_before": {"intent": "cancel_order", "known_slots": {}, "missing_slots": [], "commitment": "unknown", "unresolved_issues": []},
+                "business_state_before": env.get_business_state("C001").model_dump(),
+                "belief_state_before": belief.model_dump(),
                 "agent_visible_business_state": {"identity_verified": False, "customer_id": "C001"},
                 "tool_verification": {"passed": False, "error_codes": ["PRECONDITION_VIOLATION"], "details": []},
-                "sop_verification": {"passed": True, "error_codes": [], "details": []},
+                "sop_verification": {"passed": False, "error_codes": ["SOP_PRECONDITION_NOT_MET"], "details": []},
                 "wm_prediction": wm_pred,
                 "success": False, "done": False, "reward": 0.0,
+                "snapshot_id": snap.state_hash,
+                "snapshot_path": str(snap_path),
+                "customer_id": "C001",
             },
         ]
 
@@ -224,7 +269,8 @@ class TestWMVerifySFTvsVerifySFT:
             world_model=None,
             world_model_tokenizer=None,
             env=env,
-            tool_schemas=tool_schemas,
+            tool_schemas=env.tool_schemas,
+            goal_conditions_map={"T4": {"identity_verified": True}},
         )
 
         corrections = [r for r in sft_with_wm["sft_records"] if r.get("sample_type") == "correction"]

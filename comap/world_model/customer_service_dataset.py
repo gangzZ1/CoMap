@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Optional
 
 import torch
@@ -8,6 +9,7 @@ from torch.utils.data import Dataset
 
 from common import read_jsonl
 
+logger = logging.getLogger(__name__)
 
 WORLD_MODEL_PROMPT_TEMPLATE = """You are a dual-space world model for a customer service system. Given the current dialogue, business state, belief state, and a candidate action, predict the outcome.
 
@@ -37,6 +39,9 @@ OUTPUT_SCHEMA = json.dumps(
             "unresolved_issues": [],
         },
         "next_user_act": "str",
+        "goal_progress": 0.0,
+        "terminal_success_probability": 0.0,
+        "business_risk": 0.0,
     },
     indent=2,
 )
@@ -72,6 +77,9 @@ def build_world_model_target(
     belief_after: dict[str, Any],
     belief_before: dict[str, Any],
     next_user_act: Optional[str],
+    goal_progress: float = 0.0,
+    terminal_success_probability: float = 0.0,
+    business_risk: float = 0.0,
 ) -> str:
     known_slots_added = {
         k: v for k, v in belief_after.get("known_slots", {}).items()
@@ -88,6 +96,9 @@ def build_world_model_target(
             "unresolved_issues": belief_after.get("unresolved_issues", []),
         },
         "next_user_act": next_user_act,
+        "goal_progress": goal_progress,
+        "terminal_success_probability": terminal_success_probability,
+        "business_risk": business_risk,
     }
     return json.dumps(target, sort_keys=True, ensure_ascii=False)
 
@@ -112,6 +123,13 @@ class CustomerServiceWorldModelDataset(Dataset):
                 self.examples.append(example)
 
     def _encode_record(self, record: dict[str, Any]) -> Optional[dict[str, torch.Tensor]]:
+        core_fields = ["business_state_before", "business_state_after", "belief_state_before", "belief_state_after"]
+        missing_fields = [f for f in core_fields if not record.get(f)]
+        if missing_fields:
+            logger.warning("Skipping record %s/%s: missing core fields %s",
+                           record.get("task_id", ""), record.get("step_id", ""), missing_fields)
+            return None
+
         visible_state = record.get("agent_visible_business_state")
         if visible_state is None:
             full_state = record.get("business_state_before", {})
@@ -125,12 +143,41 @@ class CustomerServiceWorldModelDataset(Dataset):
             candidate_action=record.get("agent_action", {}),
             available_tools=record.get("available_tools", {}),
         )
+
+        goal_progress = record.get("goal_progress", 0.0)
+        if goal_progress == 0.0:
+            outcome_ver = record.get("outcome_verification")
+            if outcome_ver and isinstance(outcome_ver, dict):
+                goal_progress = outcome_ver.get("goal_progress", 0.0)
+
+        terminal_success_probability = 0.0
+        if record.get("done") and record.get("success"):
+            terminal_success_probability = 1.0
+
+        business_risk = record.get("business_risk", 0.0)
+        if business_risk == 0.0:
+            side_effects = record.get("side_effects", [])
+            if not side_effects and record.get("outcome_verification"):
+                side_effects = record.get("outcome_verification", {}).get("side_effects", [])
+            has_irreversible = any("order_status" in s or "refund_status" in s for s in side_effects)
+            sop_failed = not record.get("sop_verification", {}).get("passed", True)
+            tool_failed_high_risk = (
+                record.get("tool_result", {}).get("success") is False
+                and (record.get("agent_action", {}).get("tool_call") or {}).get("name", "")
+                in ("cancel_order", "issue_refund")
+            )
+            if has_irreversible or sop_failed or tool_failed_high_risk:
+                business_risk = 1.0
+
         target = build_world_model_target(
             tool_success=(record.get("tool_result") or {}).get("success", False),
             business_delta=record.get("business_state_delta", {}),
             belief_after=record.get("belief_state_after", {}),
             belief_before=record.get("belief_state_before", {}),
             next_user_act=(record.get("belief_state_after") or {}).get("next_user_act"),
+            goal_progress=goal_progress,
+            terminal_success_probability=terminal_success_probability,
+            business_risk=business_risk,
         )
 
         prompt_ids = self.tokenizer.encode(

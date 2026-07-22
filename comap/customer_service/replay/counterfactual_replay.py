@@ -8,11 +8,14 @@ from typing import Any, Optional
 
 from customer_service.schemas import (
     AgentAction,
+    BeliefState,
     BusinessState,
     parse_agent_action,
     OutcomeVerificationResult,
 )
 from customer_service.state_delta import compute_business_delta
+from customer_service.belief_tracker import BeliefTracker, classify_user_act
+from customer_service.reward import compute_reward
 from customer_service.verifiers import ToolVerifier, SOPVerifier, OutcomeVerifier
 
 
@@ -45,8 +48,14 @@ class CounterfactualReplayResult:
     strictly_better: bool
     progress_gain: float
     reward_gain: float
-    risk_delta: float
-    rejection_reasons: list[str]
+    risk_delta: float = 0.0
+    rejection_reasons: list[str] = field(default_factory=list)
+    snapshot_restored: bool = True
+    state_hash_before_original: str = ''
+    state_hash_before_correction: str = ''
+    state_hash_after_original: str = ''
+    state_hash_after_correction: str = ''
+    state_hash_after_restore: str = ''
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -63,6 +72,7 @@ def _execute_complete_turn(
     goal_conditions: Optional[dict[str, Any]],
     task_id: str,
     customer_id: str,
+    intent: Optional[str] = None,
 ) -> ReplayBranchResult:
     action, parse_error = parse_agent_action(json.dumps(action_dict))
     if parse_error:
@@ -93,15 +103,20 @@ def _execute_complete_turn(
     tool_verification = tool_verifier.verify(action, visible_business_state=visible_state).model_dump()
     sop_verification = sop_verifier.verify(action, business_state=BusinessState(**business_state_before)).model_dump()
 
+    user_response = None
+    next_user_act = "unknown"
+
     if user_simulator is not None:
         user_response = user_simulator.respond(
             action.response,
             tool_result=tool_result if action.tool_call else None,
         )
-        next_user_act = user_simulator.intent if not user_simulator.is_finished else "end_dialogue"
-    else:
-        user_response = None
-        next_user_act = "unknown"
+        next_user_act = classify_user_act(user_response) if user_response else ("end_dialogue" if user_simulator.is_finished else "unknown")
+
+    belief_before = BeliefState(**belief_state) if isinstance(belief_state, dict) else belief_state
+    tracker = BeliefTracker(tool_schemas={}, sop_rules=[])
+    belief = tracker.update(belief_before, user_utterance=user_response, tool_result=tool_result if action.tool_call else None, intent=intent)
+    belief_state_after = belief.model_dump()
 
     outcome_verification = {"task_success": False, "goal_progress": 0.0, "satisfied_conditions": [], "remaining_conditions": [], "side_effects": []}
     goal_progress = 0.0
@@ -121,18 +136,17 @@ def _execute_complete_turn(
         json.dumps(state_after, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:16]
 
-    reward = 0.0
-    if action.tool_call:
-        if tool_result.get("success"):
-            reward = 1.0
-        else:
-            reward = -0.5
-    if not tool_verification.get("passed", True):
-        reward -= 0.3
-    if not sop_verification.get("passed", True):
-        reward -= 0.3
-    if goal_progress > 0:
-        reward += goal_progress
+    done = user_simulator is not None and user_simulator.is_finished
+    success = goal_progress >= 1.0 if goal_conditions else False
+    reward = compute_reward(
+        action=action,
+        tool_success=tool_result.get("success") if action.tool_call else None,
+        tool_verification_passed=tool_verification.get("passed"),
+        sop_verification_passed=sop_verification.get("passed"),
+        outcome=OutcomeVerificationResult(**outcome_verification) if outcome_verification else None,
+        done=done,
+        success=success,
+    )
 
     return ReplayBranchResult(
         action=action_dict,
@@ -140,7 +154,7 @@ def _execute_complete_turn(
         business_state_before=business_state_before,
         business_state_after=business_state_after,
         business_delta=business_delta,
-        belief_state_after=copy.deepcopy(belief_state),
+        belief_state_after=belief_state_after,
         next_user_act=next_user_act,
         tool_verification=tool_verification,
         sop_verification=sop_verification,
@@ -169,29 +183,42 @@ def compare_actions_from_same_snapshot(
     require_strict_improvement: bool = True,
     high_risk_tools: Optional[list[str]] = None,
 ) -> CounterfactualReplayResult:
-    from customer_service.replay.snapshot import ReplaySnapshot
-
     if high_risk_tools is None:
         high_risk_tools = ["cancel_order", "issue_refund"]
 
-    belief_state = snapshot.restore(env, user_simulator)
+    state_hash_before_original = snapshot.state_hash
+
+    snapshot.restore(env, user_simulator)
+    belief_state = copy.deepcopy(snapshot.belief_state)
     dialogue_history = copy.deepcopy(snapshot.dialogue_history)
-    state_hash_before = snapshot.state_hash
+    intent = snapshot.belief_state.get("intent") if isinstance(snapshot.belief_state, dict) else None
 
     original_result = _execute_complete_turn(
         original_action, env, user_simulator, belief_state, dialogue_history,
         tool_verifier, sop_verifier, goal_conditions, task_id, customer_id,
+        intent=intent,
     )
+    state_hash_after_original = original_result.state_hash_after
 
     snapshot.restore(env, user_simulator)
+    state_hash_before_correction = snapshot.state_hash
+    belief_state = copy.deepcopy(snapshot.belief_state)
     dialogue_history = copy.deepcopy(snapshot.dialogue_history)
+
+    assert state_hash_before_original == state_hash_before_correction, (
+        f"Branch isolation violated: state_hash_before_original={state_hash_before_original} "
+        f"!= state_hash_before_correction={state_hash_before_correction}"
+    )
 
     correction_result = _execute_complete_turn(
         correction_action, env, user_simulator, belief_state, dialogue_history,
         tool_verifier, sop_verifier, goal_conditions, task_id, customer_id,
+        intent=intent,
     )
+    state_hash_after_correction = correction_result.state_hash_after
 
     snapshot.restore(env, user_simulator)
+    state_hash_after_restore = snapshot.state_hash
 
     rejection_reasons = []
     correction_valid = True
@@ -249,4 +276,10 @@ def compare_actions_from_same_snapshot(
         reward_gain=reward_gain,
         risk_delta=risk_delta,
         rejection_reasons=rejection_reasons,
+        snapshot_restored=True,
+        state_hash_before_original=state_hash_before_original,
+        state_hash_before_correction=state_hash_before_correction,
+        state_hash_after_original=state_hash_after_original,
+        state_hash_after_correction=state_hash_after_correction,
+        state_hash_after_restore=state_hash_after_restore,
     )

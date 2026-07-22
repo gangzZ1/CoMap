@@ -1,0 +1,75 @@
+experiment:
+  name: ablation_no_planning
+  seed: 42
+  num_rounds: 1
+
+features:
+  use_world_model: true
+  use_ema_distillation: true
+  use_planning: false
+  use_disagreement_gate: false
+  use_counterfactual_replay: false
+  use_verified_corrections: true
+  use_multi_round: false
+
+planning:
+  num_candidates: 1
+  temperature: 0.7
+  top_p: 0.9
+  max_regeneration_attempts: 0
+  safe_fallback_strategy: clarify
+
+uncertainty_gate:
+  weights:
+    tool: 0.20
+    business: 0.30
+    belief: 0.20
+    next_user_act: 0.10
+    goal_progress: 0.20
+  low_threshold: 0.15
+  high_threshold: 0.35
+
+policy:
+  model_name_or_path: null
+  learning_rate: 1.0e-4
+  epochs: 2
+  batch_size: 4
+  gradient_accumulation_steps: 12
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+
+world_model:
+  model_name_or_path: null
+  learning_rate: 2.0e-5
+  epochs_per_round: 1
+  batch_size: 2
+  gradient_accumulation_steps: 8
+  ema_momentum: 0.99
+  distill_weight: 0.1
+  distill_temperature: 2.0
+  consistency_verification_weight: 0.2
+  use_lora: true
+
+replay:
+  min_reward_gain: 0.01
+  min_progress_gain: 0.0
+  require_strict_improvement: true
+  high_risk_tools:
+    - cancel_order
+    - issue_refund
+
+data:
+  train_split: train
+  validation_split: validation
+  test_split: test
+
+rollout:
+  max_steps: 15
+  temperature: 0.7
+  save_raw_model_output: true
+
+verification:
+  require_tool_valid: true
+  require_sop_valid: true
+  require_no_severe_side_effects: true

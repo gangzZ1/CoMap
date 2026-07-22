@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
@@ -171,6 +172,11 @@ def compute_cost_metrics(
     successful_tasks: int = 0,
     replay_overhead_seconds: float = 0.0,
     total_model_calls: int = 0,
+    policy_call_count: int = 0,
+    wm_call_count: int = 0,
+    avg_candidate_count: float = 0.0,
+    avg_replay_count: float = 0.0,
+    replay_additional_latency_seconds: float = 0.0,
 ) -> dict[str, Any]:
     total_training_seconds = wm_training_seconds + policy_training_seconds
     cost_per_success = total_training_seconds / max(successful_tasks, 1)
@@ -183,11 +189,18 @@ def compute_cost_metrics(
         "total_inference_tokens": total_inference_tokens,
         "total_model_calls": total_model_calls,
         "model_calls_per_task": total_model_calls / max(num_trajectories, 1),
+        "policy_call_count": policy_call_count,
+        "policy_calls_per_task": policy_call_count / max(num_trajectories, 1),
+        "wm_call_count": wm_call_count,
+        "wm_calls_per_task": wm_call_count / max(num_trajectories, 1),
+        "avg_candidate_count": avg_candidate_count,
+        "avg_replay_count": avg_replay_count,
         "correction_candidates": correction_candidates,
         "correction_verified": correction_verified,
         "correction_replay_pass_rate": correction_verified / max(correction_candidates, 1),
         "cost_per_successful_task_seconds": cost_per_success,
         "replay_overhead_seconds": replay_overhead_seconds,
+        "replay_additional_latency_seconds": replay_additional_latency_seconds,
     }
 
 
@@ -320,6 +333,200 @@ def compute_wm_calibration_metrics(
         "goal_progress_mae": sum(progress_errors) / max(len(progress_errors), 1),
         "terminal_success_brier_score": sum(brier_scores) / max(len(brier_scores), 1),
     }
+
+
+def compute_effect_metrics(records: list[dict[str, Any]], val_records: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if not records:
+        return _empty_effect_metrics()
+    source = val_records if val_records else records
+    episodes = _group_episodes(source)
+    num_episodes = len(episodes)
+    if num_episodes == 0:
+        return _empty_effect_metrics()
+
+    success_count = 0
+    total_goal_progress = 0.0
+    total_steps = 0
+    irreversible_count = 0
+
+    tool_call_steps = 0
+    tool_name_correct = 0
+    tool_arg_em = 0
+    tool_arg_f1_total = 0.0
+    invalid_tool_calls = 0
+    sop_violations = 0
+
+    for r in source:
+        action = r.get("agent_action", {})
+        tc = action.get("tool_call")
+        if tc:
+            tool_call_steps += 1
+            tool_ver = r.get("tool_verification", {})
+            if tool_ver.get("passed", True):
+                tool_name_correct += 1
+                if tc.get("arguments"):
+                    tool_result = r.get("tool_result") or {}
+                    if isinstance(tool_result, dict) and tool_result.get("success"):
+                        tool_arg_em += 1
+                        tool_arg_f1_total += 1.0
+            else:
+                invalid_tool_calls += 1
+
+        sop_ver = r.get("sop_verification", {})
+        if isinstance(sop_ver, dict) and not sop_ver.get("passed", True):
+            sop_violations += 1
+
+    irreversible_keywords = ("order_status", "refund_status", "payment_status")
+    for eid, steps in episodes.items():
+        if any(s.get("success") for s in steps):
+            success_count += 1
+        ep_goal_progress = 0.0
+        for s in steps:
+            ov = s.get("outcome_verification")
+            if isinstance(ov, dict):
+                ep_goal_progress = max(ep_goal_progress, ov.get("goal_progress", 0.0))
+        total_goal_progress += ep_goal_progress
+        total_steps += len(steps)
+        has_irreversible = False
+        for s in steps:
+            ov = s.get("outcome_verification")
+            if isinstance(ov, dict):
+                side_effects = ov.get("side_effects", [])
+                if any(kw in str(se) for se in side_effects for kw in irreversible_keywords):
+                    has_irreversible = True
+                    break
+        if has_irreversible:
+            irreversible_count += 1
+
+    return {
+        "task_success_rate": success_count / num_episodes,
+        "tool_name_accuracy": tool_name_correct / max(tool_call_steps, 1),
+        "tool_arg_exact_match": tool_arg_em / max(tool_call_steps, 1),
+        "tool_arg_slot_f1": tool_arg_f1_total / max(tool_call_steps, 1),
+        "invalid_tool_call_rate": invalid_tool_calls / max(len(source), 1),
+        "sop_violation_rate": sop_violations / max(len(source), 1),
+        "goal_progress_avg": total_goal_progress / num_episodes,
+        "avg_turns": total_steps / num_episodes,
+        "irreversible_side_effect_rate": irreversible_count / num_episodes,
+        "num_episodes": num_episodes,
+        "num_steps": len(source),
+    }
+
+
+def _empty_effect_metrics() -> dict[str, Any]:
+    return {
+        "task_success_rate": 0.0,
+        "tool_name_accuracy": 0.0,
+        "tool_arg_exact_match": 0.0,
+        "tool_arg_slot_f1": 0.0,
+        "invalid_tool_call_rate": 0.0,
+        "sop_violation_rate": 0.0,
+        "goal_progress_avg": 0.0,
+        "avg_turns": 0.0,
+        "irreversible_side_effect_rate": 0.0,
+        "num_episodes": 0,
+        "num_steps": 0,
+    }
+
+
+def compute_wm_metrics(wm_eval_result: dict[str, Any], val_records: list[dict[str, Any]]) -> dict[str, Any]:
+    if not val_records:
+        return _empty_wm_metrics()
+
+    wm_prediction_metrics = _compute_wm_prediction_metrics(val_records)
+    calibration = compute_wm_calibration_metrics(val_records)
+
+    wm_structured = {}
+    if wm_eval_result:
+        wm_structured = wm_eval_result.get("metrics", {})
+
+    tool_success_accuracy = 0.0
+    tool_success_brier = 0.0
+    business_delta_em = 0.0
+    business_field_f1 = 0.0
+    belief_slot_f1 = 0.0
+    next_user_act_accuracy = 0.0
+    business_risk_auroc = 0.0
+    business_risk_f1 = 0.0
+
+    if wm_structured:
+        ts = wm_structured.get("tool_success_metrics", {})
+        tool_success_accuracy = ts.get("tool_success_accuracy", 0.0)
+        tool_success_brier = _compute_brier_from_tool_metrics(ts)
+
+        bd = wm_structured.get("business_delta_metrics", {})
+        business_delta_em = bd.get("business_delta_exact_match", 0.0)
+        business_field_f1 = bd.get("business_field_macro_f1", 0.0)
+
+        bm = wm_structured.get("belief_metrics", {})
+        belief_slot_f1 = bm.get("belief_field_macro_f1", 0.0)
+
+        nu = wm_structured.get("next_user_act_metrics", {})
+        next_user_act_accuracy = nu.get("next_user_act_accuracy", 0.0)
+
+    risk_records = [r for r in val_records if r.get("wm_prediction") and isinstance(r.get("wm_prediction"), dict)]
+    if risk_records:
+        risk_scores = [r.get("wm_prediction", {}).get("business_risk", 0.0) for r in risk_records]
+        risk_labels = [float(r.get("business_risk", 0.0)) for r in risk_records]
+        if any(risk_labels) and not all(risk_labels):
+            business_risk_auroc = _compute_auroc(risk_scores, [bool(l) for l in risk_labels])
+        risk_pred_binary = [s >= 0.5 for s in risk_scores]
+        tp = sum(1 for p, l in zip(risk_pred_binary, risk_labels) if p and l)
+        fp = sum(1 for p, l in zip(risk_pred_binary, risk_labels) if p and not l)
+        fn = sum(1 for p, l in zip(risk_pred_binary, risk_labels) if not p and l)
+        prec = tp / max(tp + fp, 1)
+        rec = tp / max(tp + fn, 1)
+        business_risk_f1 = 2 * prec * rec / max(prec + rec, 1e-9)
+
+    return {
+        "tool_success_accuracy": tool_success_accuracy,
+        "tool_success_brier_score": tool_success_brier,
+        "business_delta_exact_match": business_delta_em,
+        "business_field_f1": business_field_f1,
+        "belief_transition_slot_f1": belief_slot_f1,
+        "next_user_act_accuracy": next_user_act_accuracy,
+        "goal_progress_mae": calibration.get("goal_progress_mae", 0.0),
+        "terminal_success_brier_score": calibration.get("terminal_success_brier_score", 0.0),
+        "business_risk_auroc": business_risk_auroc,
+        "business_risk_f1": business_risk_f1,
+        "wm_prediction_coverage": wm_prediction_metrics["coverage"],
+        "num_val_records": len(val_records),
+    }
+
+
+def _empty_wm_metrics() -> dict[str, Any]:
+    return {
+        "tool_success_accuracy": 0.0,
+        "tool_success_brier_score": 0.0,
+        "business_delta_exact_match": 0.0,
+        "business_field_f1": 0.0,
+        "belief_transition_slot_f1": 0.0,
+        "next_user_act_accuracy": 0.0,
+        "goal_progress_mae": 0.0,
+        "terminal_success_brier_score": 0.0,
+        "business_risk_auroc": 0.0,
+        "business_risk_f1": 0.0,
+        "wm_prediction_coverage": 0.0,
+        "num_val_records": 0,
+    }
+
+
+def _compute_wm_prediction_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
+    with_pred = [r for r in records if r.get("wm_prediction") and isinstance(r.get("wm_prediction"), dict)]
+    return {
+        "coverage": len(with_pred) / max(len(records), 1),
+        "num_with_prediction": len(with_pred),
+    }
+
+
+def _compute_brier_from_tool_metrics(tool_metrics: dict[str, Any]) -> float:
+    acc = tool_metrics.get("tool_success_accuracy", 0.0)
+    n = tool_metrics.get("num_samples", 0)
+    if n == 0:
+        return 0.0
+    p_hat = acc
+    base_rate = (tool_metrics.get("tool_success_precision", 0.0) * tool_metrics.get("tool_success_recall", 0.0)) ** 0.5 if (tool_metrics.get("tool_success_precision", 0.0) + tool_metrics.get("tool_success_recall", 0.0)) > 0 else 0.5
+    return (p_hat - base_rate) ** 2
 
 
 def aggregate_round_metrics(

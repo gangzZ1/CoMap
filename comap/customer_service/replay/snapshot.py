@@ -133,6 +133,16 @@ class ReplaySnapshot:
         self._restore_rng_state(self.rng_state)
         return copy.deepcopy(self.belief_state)
 
+    @staticmethod
+    def compute_state_hash(env, user_simulator) -> str:
+        env_state = env.export_state()
+        user_sim_state = user_simulator.export_state() if user_simulator is not None else {}
+        canonical = json.dumps({
+            "environment_state": env_state,
+            "user_simulator_state": user_sim_state,
+        }, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
 
 def save_snapshot(snapshot: ReplaySnapshot, output_dir: str | Path) -> Path:
     output_path = Path(output_dir).expanduser().resolve()

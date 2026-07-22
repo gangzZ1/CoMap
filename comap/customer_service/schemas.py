@@ -125,6 +125,15 @@ class CustomerServiceStepRecord:
     planning_trace: Optional[dict[str, Any]] = None
     selected_candidate_id: Optional[str] = None
     selection_source: Optional[str] = None
+    executed_action_hash: Optional[str] = None
+    planning_model_calls: int = 0
+    replay_count: int = 0
+    regeneration_count: int = 0
+    tool_success: Optional[bool] = None
+    business_risk: float = 0.0
+    terminal_success_probability: float = 0.0
+    next_user_act: Optional[str] = None
+    goal_progress: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

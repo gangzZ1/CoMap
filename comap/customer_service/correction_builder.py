@@ -109,9 +109,18 @@ class CorrectionBuilder:
             }
 
         if "MISSING_REQUIRED_PARAM" in error_codes or "MISSING_IDENTITY_VERIFICATION" in error_codes:
+            customer_id = business_state.get("customer_id") or args.get("customer_id")
+            if customer_id and ("MISSING_IDENTITY_VERIFICATION" in error_codes or "PRECONDITION_VIOLATION" in error_codes):
+                return {
+                    "strategy": "verify_identity_first",
+                    "tool_call": {
+                        "name": "verify_customer",
+                        "arguments": {"customer_id": customer_id},
+                    },
+                    "response": "For security purposes, I need to verify your identity first.",
+                }
             missing_params = self._get_missing_params(tool_name, args, available_tools)
-            if "identity_verified" in str(missing_params) or "PRECONDITION_VIOLATION" in error_codes:
-                customer_id = business_state.get("customer_id") or args.get("customer_id")
+            if "identity_verified" in str(missing_params):
                 if customer_id:
                     return {
                         "strategy": "verify_identity_first",

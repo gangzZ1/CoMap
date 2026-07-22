@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -151,6 +152,14 @@ class LoRAEMATeacher:
 
     def get_teacher_model(self) -> nn.Module:
         return self._student
+
+    @contextmanager
+    def use_ema_weights(self):
+        self._apply_ema_state()
+        try:
+            yield
+        finally:
+            self._apply_student_state()
 
     def _apply_ema_state(self) -> None:
         self._saved_student_state: dict[str, torch.Tensor] = {}

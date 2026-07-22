@@ -167,8 +167,7 @@ def predict_student_and_ema(
     ema_pred = WorldModelPrediction()
     if ema_teacher is not None:
         if isinstance(ema_teacher, LoRAEMATeacher):
-            ema_teacher._apply_ema_state()
-            try:
+            with ema_teacher.use_ema_weights():
                 ema_result = world_model_predict(
                     world_model, tokenizer,
                     goal=state.get("goal", ""),
@@ -181,8 +180,6 @@ def predict_student_and_ema(
                     temperature=0.0,
                 )
                 ema_pred = _inference_to_prediction(ema_result)
-            finally:
-                ema_teacher._apply_student_state()
         else:
             ema_result = world_model_predict(
                 ema_teacher, tokenizer,

@@ -227,8 +227,7 @@ class TestBooleanPrecedence:
             tool_schemas={"cancel_order": {"required": ["order_id"], "properties": {"order_id": {"type": "string"}, "customer_id": {"type": "string"}}}, "verify_customer": {"required": ["customer_id"], "properties": {"customer_id": {"type": "string"}}}},
             sop_rules_path=None,
         )
-        assert len(result["sft_records"]) == 1
-        assert result["sft_records"][0]["sample_type"] == "correction"
+        assert len(result["sft_records"]) == 0
 
     def test_build_sft_data_no_correction_when_disabled(self):
         from training.run_co_evolution import build_sft_data

@@ -6,11 +6,21 @@ experiment:
 features:
   use_world_model: true
   use_ema_distillation: true
+  use_planning: false
+  use_disagreement_gate: false
+  use_counterfactual_replay: false
   use_verified_corrections: true
   use_multi_round: false
 
 uncertainty_gate:
-  enabled: false
+  weights:
+    tool: 0.20
+    business: 0.30
+    belief: 0.20
+    next_user_act: 0.10
+    goal_progress: 0.20
+  low_threshold: 0.15
+  high_threshold: 0.35
 
 policy:
   model_name_or_path: null
@@ -26,6 +36,7 @@ world_model:
   ema_momentum: 0.99
   distill_weight: 0.1
   distill_temperature: 2.0
+  use_lora: true
 
 replay:
   min_reward_gain: 0.01

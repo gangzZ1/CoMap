@@ -59,7 +59,7 @@ def compute_structured_loss(
     teacher_logits: torch.Tensor | None = None,
     distill_weight: float = 0.1,
     distill_temperature: float = 2.0,
-    consistency_verification_weight: float = 0.0,
+    consistency_verification_weight: float = 0.0,  # verification-only; not used in gradient computation when 0.0
     consistency_loss: float | None = None,
     ignore_index: int = -100,
 ) -> dict[str, torch.Tensor]:

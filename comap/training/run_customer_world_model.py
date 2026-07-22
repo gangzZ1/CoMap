@@ -62,6 +62,7 @@ def train_world_model(
     seed: int = 42,
     resume_from: Optional[str] = None,
     use_lora: bool = False,
+    init_mode: str = 'continue_training',
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
 
@@ -98,12 +99,22 @@ def train_world_model(
     start_epoch = 0
     if resume_from:
         resume_path = Path(resume_from).expanduser().resolve()
-        _load_checkpoint(
-            resume_path, model, ema, optimizer, scheduler,
-            trainer_state, use_lora_ema=use_lora_ema,
-        )
-        start_epoch = trainer_state.epoch
-        print(f"  Resumed from epoch {start_epoch}, global_step {trainer_state.global_step}")
+        if init_mode == 'next_round_init':
+            _load_checkpoint(
+                resume_path, model, ema, None, None,
+                trainer_state, use_lora_ema=use_lora_ema,
+            )
+            trainer_state.global_step = 0
+            trainer_state.epoch = 0
+            start_epoch = 0
+            print(f"  next_round_init: loaded Student/EMA weights from {resume_path}, reset optimizer/step")
+        else:
+            _load_checkpoint(
+                resume_path, model, ema, optimizer, scheduler,
+                trainer_state, use_lora_ema=use_lora_ema,
+            )
+            start_epoch = trainer_state.epoch
+            print(f"  Resumed from epoch {start_epoch}, global_step {trainer_state.global_step}")
 
     end_epoch = start_epoch + epochs
     metrics_log = []
@@ -127,9 +138,8 @@ def train_world_model(
             if distill_weight > 0:
                 with torch.no_grad():
                     if use_lora_ema:
-                        ema._apply_ema_state()
-                        teacher_outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-                        ema._apply_student_state()
+                        with ema.use_ema_weights():
+                            teacher_outputs = model(input_ids=input_ids, attention_mask=attention_mask)
                     else:
                         teacher_outputs = ema.teacher(input_ids=input_ids, attention_mask=attention_mask)
                     teacher_logits = teacher_outputs.logits

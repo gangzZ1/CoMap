@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -14,6 +16,8 @@ from world_model.disagreement import (
     GateDecision,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class PlanningResult:
@@ -24,6 +28,9 @@ class PlanningResult:
     selection_source: str = "rule_fallback"
     replay_result: Optional[dict[str, Any]] = None
     regeneration_count: int = 0
+    snapshot_id: Optional[str] = None
+    state_restored: bool = False
+    replay_results: list = field(default_factory=list)
 
 
 class VerifiedActionPlanner:
@@ -43,6 +50,7 @@ class VerifiedActionPlanner:
         self.score_weights = planning_cfg.get("score_weights", {})
         self.use_planning = config.get("features", {}).get("use_planning", False)
         self.use_gate = config.get("features", {}).get("use_disagreement_gate", False)
+        self.tool_schemas = tool_schemas
 
         self.generator = CandidateGenerator(
             num_candidates=self.num_candidates,
@@ -64,35 +72,210 @@ class VerifiedActionPlanner:
         snapshot=None,
         env=None,
         user_simulator=None,
+        tool_verifier=None,
+        sop_verifier=None,
+        goal_conditions=None,
     ) -> PlanningResult:
         if not self.use_planning and not self.use_gate:
             return PlanningResult(selection_source="single_action")
 
-        candidates = self._generate_candidates(policy_model, policy_tokenizer, state)
+        regeneration_count = 0
+        all_candidates: list[ActionCandidate] = []
 
-        ranked = self._predict_gate_rank(
-            candidates, student_world_model, ema_teacher, world_model_tokenizer, state,
-        )
+        for attempt in range(1 + self.max_regeneration_attempts):
+            candidates = self._generate_candidates(policy_model, policy_tokenizer, state)
 
-        selected = select_best_action(ranked)
-
-        if selected is None:
-            return PlanningResult(
-                candidates=candidates,
-                ranked_candidates=ranked,
-                selected_action={"strategy": "clarify", "tool_call": None, "response": "I need more information to proceed."},
-                selection_source="safe_fallback",
-                regeneration_count=0,
+            candidates = self._pre_check_filter(
+                candidates, state, tool_verifier, sop_verifier,
             )
 
+            all_candidates.extend(candidates)
+
+            if not candidates and attempt < self.max_regeneration_attempts:
+                regeneration_count += 1
+                continue
+            elif not candidates:
+                break
+
+            if self.use_gate and ema_teacher is None and student_world_model is not None:
+                raise ValueError(
+                    "use_disagreement_gate is enabled but ema_teacher is None. "
+                    "Cannot apply disagreement gate without an EMA teacher."
+                )
+
+            ranked = self._predict_gate_rank(
+                candidates, student_world_model, ema_teacher, world_model_tokenizer, state,
+            )
+
+            accept_candidates = [r for r in ranked if r.gate_decision == "accept_prediction" and r.candidate.parse_valid]
+            replay_candidates = [r for r in ranked if r.gate_decision == "require_replay" and r.candidate.parse_valid]
+            reject_candidates = [r for r in ranked if r.gate_decision in ("reject_or_regenerate", "reject_invalid_json", "reject_invalid_tool")]
+
+            if accept_candidates:
+                best = accept_candidates[0]
+                selection_source = "low_disagreement_accept"
+                return PlanningResult(
+                    candidates=all_candidates,
+                    ranked_candidates=ranked,
+                    selected_action=best.candidate.action if best.candidate and best.candidate.action else {},
+                    selected_candidate_id=best.candidate.candidate_id if best.candidate else None,
+                    selection_source=selection_source,
+                    regeneration_count=regeneration_count,
+                    snapshot_id=snapshot.state_hash if snapshot else None,
+                )
+
+            if replay_candidates and snapshot is not None and env is not None:
+                replayed = self._replay_candidates(
+                    replay_candidates, snapshot, env, user_simulator,
+                    tool_verifier, sop_verifier, goal_conditions, state,
+                )
+                if replayed is not None:
+                    best_rc, replay_result = replayed
+                    snapshot.restore(env, user_simulator)
+                    return PlanningResult(
+                        candidates=all_candidates,
+                        ranked_candidates=ranked,
+                        selected_action=best_rc.candidate.action if best_rc.candidate and best_rc.candidate.action else {},
+                        selected_candidate_id=best_rc.candidate.candidate_id if best_rc.candidate else None,
+                        selection_source="replay_verified",
+                        replay_result=replay_result,
+                        regeneration_count=regeneration_count,
+                        snapshot_id=snapshot.state_hash if snapshot else None,
+                        state_restored=True,
+                        replay_results=[replay_result],
+                    )
+                snapshot.restore(env, user_simulator)
+
+            if attempt < self.max_regeneration_attempts:
+                regeneration_count += 1
+                continue
+            else:
+                break
+
         return PlanningResult(
-            candidates=candidates,
-            ranked_candidates=ranked,
-            selected_action=selected.candidate.action if selected.candidate and selected.candidate.action else {},
-            selected_candidate_id=selected.candidate.candidate_id if selected.candidate else None,
-            selection_source=selected.gate_decision,
-            regeneration_count=0,
+            candidates=all_candidates,
+            ranked_candidates=[],
+            selected_action=self._safe_fallback_action(state),
+            selection_source="safe_fallback",
+            regeneration_count=regeneration_count,
+            snapshot_id=snapshot.state_hash if snapshot else None,
         )
+
+    def _pre_check_filter(
+        self,
+        candidates: list[ActionCandidate],
+        state: dict[str, Any],
+        tool_verifier=None,
+        sop_verifier=None,
+    ) -> list[ActionCandidate]:
+        from customer_service.schemas import parse_agent_action, BusinessState
+
+        filtered = []
+        for c in candidates:
+            if not c.parse_valid:
+                continue
+
+            action_dict = c.action
+            raw = json.dumps(action_dict)
+            action, parse_error = parse_agent_action(raw)
+            if parse_error:
+                continue
+
+            if action.tool_call is not None:
+                tool_name = action.tool_call.name
+                if tool_name not in self.tool_schemas:
+                    continue
+
+                schema = self.tool_schemas[tool_name]
+                required_params = schema.get("required", [])
+                all_missing = [
+                    p for p in required_params
+                    if p not in (action.tool_call.arguments or {})
+                ]
+                if all_missing:
+                    continue
+
+                if tool_verifier is not None:
+                    visible_state = state.get("visible_business_state", {})
+                    if isinstance(visible_state, dict):
+                        vis_bs = BusinessState(**visible_state)
+                    else:
+                        vis_bs = visible_state
+                    tool_ver_result = tool_verifier.verify(action, visible_business_state=vis_bs)
+                    if not tool_ver_result.passed:
+                        continue
+
+                if sop_verifier is not None:
+                    bs_dict = state.get("visible_business_state") or state.get("belief_state", {})
+                    if isinstance(bs_dict, dict):
+                        try:
+                            bs = BusinessState(**bs_dict)
+                        except Exception:
+                            bs = BusinessState()
+                    else:
+                        bs = BusinessState()
+                    sop_ver_result = sop_verifier.verify(action, business_state=bs)
+                    if not sop_ver_result.passed:
+                        continue
+
+            filtered.append(c)
+
+        if not filtered:
+            filtered = [c for c in candidates if c.parse_valid]
+
+        return filtered
+
+    def _replay_candidates(
+        self,
+        replay_candidates: list[RankedCandidate],
+        snapshot,
+        env,
+        user_simulator,
+        tool_verifier,
+        sop_verifier,
+        goal_conditions,
+        state: dict[str, Any],
+    ):
+        from customer_service.replay.counterfactual_replay import compare_actions_from_same_snapshot
+
+        customer_id = state.get("customer_id", "")
+        task_id = snapshot.task_id if hasattr(snapshot, "task_id") else ""
+
+        for rc in replay_candidates:
+            if not rc.candidate.action:
+                continue
+
+            dummy_original = {"strategy": "noop", "tool_call": None, "response": ""}
+            try:
+                replay_result = compare_actions_from_same_snapshot(
+                    snapshot=snapshot,
+                    original_action=dummy_original,
+                    correction_action=rc.candidate.action,
+                    env=env,
+                    user_simulator=user_simulator,
+                    tool_verifier=tool_verifier,
+                    sop_verifier=sop_verifier,
+                    goal_conditions=goal_conditions,
+                    task_id=task_id,
+                    customer_id=customer_id,
+                )
+            except Exception as e:
+                logger.warning("Replay comparison failed for candidate %s: %s", rc.candidate.candidate_id, e)
+                snapshot.restore(env, user_simulator)
+                continue
+
+            if replay_result.correction_valid:
+                return rc, replay_result.to_dict()
+
+        return None
+
+    @staticmethod
+    def _safe_fallback_action(state: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "strategy": "clarify",
+            "tool_call": None,
+            "response": "I need more information to proceed. Could you please clarify your request?",
+        }
 
     def _generate_candidates(self, policy_model, policy_tokenizer, state):
         if not self.use_planning:

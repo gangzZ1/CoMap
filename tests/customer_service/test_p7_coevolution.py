@@ -243,7 +243,7 @@ class TestMultiRoundFlowIntegration:
         assert effective_rounds == 3
 
     def test_ema_requires_world_model(self):
-        with pytest.raises(ValueError, match="use_ema_distillation requires use_world_model"):
+        with pytest.raises(ValueError, match="use_ema_distillation.*requires.*use_world_model"):
             from training.run_co_evolution import run_co_evolution
             import tempfile
             config = {

@@ -29,19 +29,22 @@ class FakePeftModel(nn.Module):
     def parameters(self):
         return self.base_model.parameters()
 
+    def named_parameters(self):
+        return self.base_model.named_parameters()
+
 
 class FakeAdapter(nn.Module):
     def __init__(self, base_model, lora_a, lora_b):
         super().__init__()
         self.model = base_model
-        self.lora_a = lora_a
-        self.lora_b = lora_b
+        self.lora_A = lora_a
+        self.lora_B = lora_b
 
     def forward(self, x):
-        return self.model(x) + x @ self.lora_a.T @ self.lora_b.T
+        return self.model(x) + x @ self.lora_A.T @ self.lora_B.T
 
     def save_pretrained(self, path):
-        torch.save({"lora_a": self.lora_a.data, "lora_b": self.lora_b.data}, path)
+        torch.save({"lora_A": self.lora_A.data, "lora_B": self.lora_B.data}, path)
 
 
 class TestEMATeacherFloatBuffers:
@@ -107,11 +110,88 @@ class TestLoRAEMATeacher:
         for tensor in ema.ema_state.values():
             assert not tensor.requires_grad
 
-    def test_get_teacher_model(self):
+    def test_use_ema_weights_context_manager(self):
         model = self._make_peft_model()
         ema = LoRAEMATeacher(model, momentum=0.99)
-        teacher = ema.get_teacher_model()
-        assert teacher is model
+
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name in ema.ema_state:
+                    p.add_(torch.ones_like(p))
+        ema.update()
+
+        student_params_before = {name: p.data.clone() for name, p in model.named_parameters() if name in ema.ema_state}
+
+        with ema.use_ema_weights():
+            for name, p in model.named_parameters():
+                if name in ema.ema_state:
+                    assert not torch.equal(p.data, student_params_before[name])
+
+        for name, p in model.named_parameters():
+            if name in ema.ema_state:
+                assert torch.equal(p.data, student_params_before[name])
+
+    def test_use_ema_weights_restores_on_exception(self):
+        model = self._make_peft_model()
+        ema = LoRAEMATeacher(model, momentum=0.99)
+
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name in ema.ema_state:
+                    p.add_(torch.ones_like(p))
+        ema.update()
+
+        student_params_before = {name: p.data.clone() for name, p in model.named_parameters() if name in ema.ema_state}
+
+        with pytest.raises(RuntimeError):
+            with ema.use_ema_weights():
+                for name, p in model.named_parameters():
+                    if name in ema.ema_state:
+                        assert not torch.equal(p.data, student_params_before[name])
+                raise RuntimeError("test error")
+
+        for name, p in model.named_parameters():
+            if name in ema.ema_state:
+                assert torch.equal(p.data, student_params_before[name])
+
+    def test_ema_differs_from_student_after_update(self):
+        model = self._make_peft_model()
+        ema = LoRAEMATeacher(model, momentum=0.5)
+
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name in ema.ema_state:
+                    p.add_(torch.ones_like(p))
+        ema.update()
+
+        any_different = False
+        for name, ema_val in ema.ema_state.items():
+            student_val = dict(model.named_parameters())[name].data
+            if not torch.equal(ema_val, student_val):
+                any_different = True
+                break
+        assert any_different
+
+    def test_get_teacher_model_different_output_in_context(self):
+        model = self._make_peft_model()
+        ema = LoRAEMATeacher(model, momentum=0.99)
+
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name in ema.ema_state:
+                    p.add_(torch.ones_like(p) * 10.0)
+        ema.update()
+
+        x = torch.randn(2, 4)
+        model.eval()
+        with torch.no_grad():
+            student_output = model(x).clone()
+
+        with ema.use_ema_weights():
+            with torch.no_grad():
+                ema_output = model(x).clone()
+
+        assert not torch.allclose(student_output, ema_output, atol=1e-6)
 
     def test_momentum_zero(self):
         model = self._make_peft_model()

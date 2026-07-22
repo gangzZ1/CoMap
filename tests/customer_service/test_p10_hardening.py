@@ -106,6 +106,8 @@ class TestDataLeakageAudit:
             "goal": "Cancel",
             "dialogue_history": [],
             "agent_visible_business_state": {"identity_verified": False, "customer_id": "C001"},
+            "business_state_before": {"identity_verified": False, "customer_id": "C001"},
+            "business_state_after": {"identity_verified": True, "customer_id": "C001"},
             "belief_state_before": {"intent": "cancel_order"},
             "agent_action": {"strategy": "cancel", "tool_call": None, "response": "ok"},
             "available_tools": {},

@@ -117,6 +117,11 @@ class TestDisagreementGating:
             config=_make_config(use_planning=True, use_gate=True),
             tool_schemas={},
         )
+        mock_snapshot = MagicMock()
+        mock_snapshot.state_hash = "abc123"
+        mock_snapshot.restore = MagicMock()
+        mock_snapshot.task_id = "T001"
+        mock_env = MagicMock()
         candidates = [_make_candidate("c1")]
         with patch.object(planner.generator, "generate", return_value=candidates):
             result = planner.plan(
@@ -126,8 +131,10 @@ class TestDisagreementGating:
                 ema_teacher=MagicMock(),
                 world_model_tokenizer=MagicMock(),
                 state={},
+                snapshot=mock_snapshot,
+                env=mock_env,
             )
-        assert result.selection_source == "require_replay"
+        assert result.selection_source == "safe_fallback"
 
     @patch("customer_service.planning.planner.predict_student_and_ema")
     @patch("customer_service.planning.planner.compute_disagreement")
@@ -152,7 +159,7 @@ class TestDisagreementGating:
                 world_model_tokenizer=MagicMock(),
                 state={},
             )
-        assert result.selection_source == "accept_prediction"
+        assert result.selection_source == "low_disagreement_accept"
 
 
 class TestSafeFallback:
@@ -166,7 +173,7 @@ class TestSafeFallback:
             result = planner.plan(
                 policy_model=None,
                 policy_tokenizer=None,
-                student_world_model=MagicMock(),
+                student_world_model=None,
                 ema_teacher=None,
                 world_model_tokenizer=None,
                 state={},
@@ -183,7 +190,7 @@ class TestSafeFallback:
             result = planner.plan(
                 policy_model=None,
                 policy_tokenizer=None,
-                student_world_model=MagicMock(),
+                student_world_model=None,
                 ema_teacher=None,
                 world_model_tokenizer=None,
                 state={},
