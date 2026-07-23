@@ -258,6 +258,7 @@ class VerifiedActionPlanner:
                     goal_conditions=goal_conditions,
                     task_id=task_id,
                     customer_id=customer_id,
+                    tool_schemas=self.tool_schemas,
                 )
             except Exception as e:
                 logger.warning("Replay comparison failed for candidate %s: %s", rc.candidate.candidate_id, e)

@@ -10,7 +10,7 @@ from customer_service.replay.snapshot import ReplaySnapshot, save_snapshot
 from integrations.mock_retail.environment import MockRetailEnvironment
 from integrations.mock_retail.user_simulator import MockRetailUserSimulator
 from customer_service.belief_tracker import BeliefTracker
-from training.run_co_evolution import build_sft_data, _replay_correction
+from training.run_co_evolution import build_sft_data
 
 
 RETAIL_TOOLS = {

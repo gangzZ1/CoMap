@@ -137,19 +137,23 @@ class CoEvolutionRunner:
         use_ema_distillation = self.features.get("use_ema_distillation", False)
         tool_schemas = env.tool_schemas if hasattr(env, "tool_schemas") else {}
 
-        model, tokenizer = self._stage0_load_previous(
+        model, tokenizer, prev_wm_model, prev_wm_tokenizer, prev_ema_teacher = self._stage0_load_previous(
             round_id, policy_model_path=policy_model_path,
+            wm_model_path=wm_model_path,
         )
 
         disable_gate_for_round0 = (
             round_id == 0
             and self.features.get("use_disagreement_gate", False)
-            and not self._has_previous_wm_checkpoint(round_id)
+            and prev_wm_model is None
         )
+        if disable_gate_for_round0:
+            print(f"  [R{round_id}] Bootstrap mode: gate disabled for Round 0 (no trained WM). "
+                  "Use warm_start_path in WM config to enable gate from Round 0.")
 
         train_records = self._stage1_rollout(
             round_id, model, tokenizer, env, train_tasks, round_dir,
-            wm_model=None, wm_tokenizer=None, ema_teacher=None,
+            wm_model=prev_wm_model, wm_tokenizer=prev_wm_tokenizer, ema_teacher=prev_ema_teacher,
             disable_gate=disable_gate_for_round0,
         )
 
@@ -158,8 +162,8 @@ class CoEvolutionRunner:
         )
 
         wm_training_seconds = 0.0
-        wm_model = None
-        wm_tokenizer = None
+        wm_model = prev_wm_model
+        wm_tokenizer = prev_wm_tokenizer
         wm_train_result = None
         wm_eval_result = None
 
@@ -170,11 +174,14 @@ class CoEvolutionRunner:
                 use_ema_distillation=use_ema_distillation,
             )
 
-        gate_records, replay_records = self._stage4_planning_gate_replay(
+        gate_records_from_trajectories, replay_records = self._stage4_planning_gate_replay(
             round_id, train_records, wm_model, wm_tokenizer, env,
             wm_train_result, round_dir, tool_schemas,
             disable_gate=disable_gate_for_round0,
+            policy_model=model, policy_tokenizer=tokenizer,
         )
+
+        gate_records = self._collect_online_gate_records(train_records, gate_records_from_trajectories)
 
         sft_result = self._stage4_build_verified_sft(
             round_id, train_records, env, tool_schemas, wm_model, wm_tokenizer, round_dir,
@@ -271,6 +278,7 @@ class CoEvolutionRunner:
         round_id: int,
         *,
         policy_model_path: str,
+        wm_model_path: str | None = None,
     ):
         from training.run_co_evolution import _load_policy_model, _load_round_checkpoint
 
@@ -285,13 +293,69 @@ class CoEvolutionRunner:
             else:
                 model, tokenizer = _load_policy_model(policy_model_path)
 
-        prev_wm_dir = self.output_dir / f"round_{round_id - 1}" / "world_model_student" if round_id > 0 else None
-        if prev_wm_dir and prev_wm_dir.exists():
-            print(f"  [R{round_id}] Stage 0: Found previous WM checkpoint at {prev_wm_dir}")
+        wm_model = None
+        wm_tokenizer = None
+        ema_teacher = None
+        prev_wm_student_dir = self.output_dir / f"round_{round_id - 1}" / "world_model_student" if round_id > 0 else None
+
+        if prev_wm_student_dir and prev_wm_student_dir.exists():
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+            wm_cfg = self.config.get("world_model", {})
+            wm_base_path = wm_model_path or policy_model_path
+            wm_tokenizer = AutoTokenizer.from_pretrained(wm_base_path, trust_remote_code=True)
+            if wm_tokenizer.pad_token is None:
+                wm_tokenizer.pad_token = wm_tokenizer.eos_token
+            wm_model = AutoModelForCausalLM.from_pretrained(
+                wm_base_path, trust_remote_code=True,
+                torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+            )
+            use_wm_lora = wm_cfg.get("use_lora", False)
+            if use_wm_lora and (prev_wm_student_dir / "adapter_config.json").exists():
+                from peft import PeftModel
+                wm_model = PeftModel.from_pretrained(wm_model, str(prev_wm_student_dir), is_trainable=False)
+                if torch.cuda.is_available():
+                    wm_model.cuda()
+                wm_model.eval()
+            print(f"  [R{round_id}] Stage 0: Loaded previous WM from {prev_wm_student_dir}")
+
+            prev_ema_path = self.output_dir / f"round_{round_id - 1}" / "world_model_ema" / "ema_teacher_lora.pt"
+            if prev_ema_path.exists() and use_wm_lora and hasattr(wm_model, "base_model"):
+                from world_model.ema import LoRAEMATeacher
+                try:
+                    ema_teacher = LoRAEMATeacher.from_checkpoint(
+                        wm_model, str(prev_ema_path),
+                        device=next(wm_model.parameters()).device if list(wm_model.parameters()) else None,
+                    )
+                    print(f"  [R{round_id}] Stage 0: Loaded previous EMA teacher from {prev_ema_path}")
+                except Exception as e:
+                    print(f"  [R{round_id}] Stage 0: Could not load EMA teacher: {e}")
         else:
             print(f"  [R{round_id}] Stage 0: No previous WM checkpoint (round_id={round_id})")
 
-        return model, tokenizer
+        warm_start_path = self.config.get("world_model", {}).get("warm_start_path")
+        if round_id == 0 and warm_start_path:
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+            wm_cfg = self.config.get("world_model", {})
+            wm_tokenizer = AutoTokenizer.from_pretrained(wm_model_path or policy_model_path, trust_remote_code=True)
+            if wm_tokenizer.pad_token is None:
+                wm_tokenizer.pad_token = wm_tokenizer.eos_token
+            wm_model = AutoModelForCausalLM.from_pretrained(
+                wm_model_path or policy_model_path, trust_remote_code=True,
+                torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+            )
+            use_wm_lora = wm_cfg.get("use_lora", False)
+            warm_start_path_obj = Path(warm_start_path)
+            if use_wm_lora and (warm_start_path_obj / "adapter_config.json").exists():
+                from peft import PeftModel
+                wm_model = PeftModel.from_pretrained(wm_model, str(warm_start_path_obj), is_trainable=False)
+                if torch.cuda.is_available():
+                    wm_model.cuda()
+                wm_model.eval()
+            print(f"  [R{round_id}] Stage 0: Warm-start WM loaded from {warm_start_path}")
+
+        return model, tokenizer, wm_model, wm_tokenizer, ema_teacher
 
     def _stage1_rollout(
         self,
@@ -309,6 +373,21 @@ class CoEvolutionRunner:
     ) -> list[dict[str, Any]]:
         from training.run_co_evolution import rollout
 
+        use_gate = self.features.get("use_disagreement_gate", False)
+        has_wm_for_gate = wm_model is not None and wm_tokenizer is not None
+
+        if use_gate and not has_wm_for_gate and not disable_gate:
+            raise ValueError(
+                "use_disagreement_gate=true but no WM/EMA available for online gating. "
+                "Either provide a warm_start_path for Round 0 or ensure previous round WM checkpoint exists."
+            )
+
+        effective_disable_gate = disable_gate or not has_wm_for_gate
+        if effective_disable_gate and use_gate:
+            print(f"  [R{round_id}] Stage 1: GATE DISABLED (no trained WM available); using bootstrap mode")
+        elif has_wm_for_gate and use_gate:
+            print(f"  [R{round_id}] Stage 1: GATE ENABLED — Student-EMA disagreement will gate actions online")
+
         print(f"  [R{round_id}] Stage 1: Online verified planning Rollout...")
 
         current_policy_ckpt = f"round_{round_id - 1}" if round_id > 0 else "base"
@@ -318,11 +397,16 @@ class CoEvolutionRunner:
         if self.features.get("use_planning", False):
             from customer_service.planning.planner import VerifiedActionPlanner
             planner = VerifiedActionPlanner(config=self.config, tool_schemas=env.tool_schemas if hasattr(env, "tool_schemas") else {})
+            if effective_disable_gate:
+                planner.use_gate = False
 
         train_records = rollout(
             model, tokenizer, env, train_tasks, self.config,
             round_id=round_id, policy_ckpt=current_policy_ckpt, output_dir=rollout_dir,
-            planner=planner, world_model=wm_model, world_model_tokenizer=wm_tokenizer, ema_teacher=ema_teacher,
+            planner=planner,
+            world_model=wm_model if not effective_disable_gate else None,
+            world_model_tokenizer=wm_tokenizer if not effective_disable_gate else None,
+            ema_teacher=ema_teacher if not effective_disable_gate else None,
         )
         write_jsonl(train_records, str(round_dir / "rollout.jsonl"))
         print(f"  Collected {len(train_records)} step records from {len(train_tasks)} tasks")
@@ -486,6 +570,8 @@ class CoEvolutionRunner:
         tool_schemas: dict,
         *,
         disable_gate: bool = False,
+        policy_model=None,
+        policy_tokenizer=None,
     ) -> tuple[list[dict], list[dict]]:
         print(f"  [R{round_id}] Stage 4: Build verified Policy SFT data (planning, gating, replay)...")
 
@@ -505,15 +591,18 @@ class CoEvolutionRunner:
         from customer_service.planning.candidate_generator import CandidateGenerator
         from world_model.disagreement import predict_student_and_ema, apply_confidence_gate, compute_disagreement
         from customer_service.verifiers import ToolVerifier, SOPVerifier
+        from integrations.mock_retail.user_simulator import MockRetailUserSimulator
 
         planning_cfg = self.config.get("planning", {})
         gate_cfg = self.config.get("uncertainty_gate", {})
         high_risk_tools = self.config.get("replay", {}).get("high_risk_tools", ["cancel_order", "issue_refund"])
+        sop_rules = tool_schemas
 
         generator = CandidateGenerator(
             num_candidates=planning_cfg.get("num_candidates", 4),
             temperature=planning_cfg.get("temperature", 0.7),
             top_p=planning_cfg.get("top_p", 0.9),
+            tool_schemas=tool_schemas,
         )
 
         ema_teacher = None
@@ -578,9 +667,9 @@ class CoEvolutionRunner:
 
                     snapshot = load_snapshot(snapshot_path)
                     correction_action = None
-                    if use_planning:
+                    if use_planning and policy_model is not None and policy_tokenizer is not None:
                         candidates = generator.generate(
-                            wm_model, wm_tokenizer, state, num_candidates=1,
+                            policy_model, policy_tokenizer, state, num_candidates=1,
                         )
                         for c in candidates:
                             if c.parse_valid and c.action:
@@ -588,14 +677,25 @@ class CoEvolutionRunner:
                                 break
 
                     if correction_action:
+                        record_intent = (snapshot.belief_state or {}).get("intent") if isinstance(snapshot.belief_state, dict) else None
+                        intent_str = record_intent or "query_order"
+                        customer_id = (state.get("visible_business_state") or {}).get("customer_id", "")
+                        order_id = (state.get("business_state_before") or {}).get("order_id", "")
+                        replay_user_sim = MockRetailUserSimulator(
+                            intent=intent_str,
+                            customer_id=customer_id,
+                            order_id=order_id,
+                        )
                         replay_result = compare_actions_from_same_snapshot(
                             snapshot=snapshot,
                             original_action=action,
                             correction_action=correction_action,
                             env=env,
-                            user_simulator=None,
+                            user_simulator=replay_user_sim,
                             tool_verifier=tool_verifier,
                             sop_verifier=sop_verifier,
+                            tool_schemas=tool_schemas,
+                            sop_rules=sop_rules,
                         )
                         replay_records.append({
                             "task_id": record.get("task_id", ""),
@@ -615,6 +715,20 @@ class CoEvolutionRunner:
                                 "progress_gain": replay_result.progress_gain,
                                 "reward_gain": replay_result.reward_gain,
                             })
+                            replay_records.append({
+                                "task_id": record.get("task_id", ""),
+                                "step_id": record.get("step_id", 0),
+                                "snapshot_id": record.get("snapshot_id", ""),
+                                "original_action": action,
+                                "correction_action": correction_action,
+                                "strictly_better": replay_result.strictly_better,
+                                "progress_gain": replay_result.progress_gain,
+                                "reward_gain": replay_result.reward_gain,
+                                "risk_delta": replay_result.risk_delta,
+                                "rejection_reasons": replay_result.rejection_reasons,
+                                "original_branch": replay_result.original.to_dict(),
+                                "correction_branch": replay_result.correction.to_dict(),
+                            })
 
         if gate_records:
             write_jsonl(gate_records, str(round_dir / "gate_records.jsonl"))
@@ -622,15 +736,33 @@ class CoEvolutionRunner:
             write_jsonl(replay_records, str(round_dir / "replay_results.jsonl"))
             wm_replay_records = []
             for rr in replay_records:
-                for branch_key, source in [("original", "replay_original"), ("correction", "replay_correction")]:
+                for branch_key, source in [("original", "original_branch"), ("correction", "correction_branch")]:
+                    branch = rr.get(branch_key, {})
+                    if not branch:
+                        continue
                     wm_replay_records.append({
                         "task_id": rr.get("task_id", ""),
                         "episode_id": rr.get("task_id", ""),
                         "step_id": rr.get("step_id", 0),
                         "transition_source": source,
                         "environment_verified": True,
-                        "sample_weight": 1.0,
-                        "agent_action": rr.get(branch_key + "_action", {}),
+                        "sample_weight": 0.5,
+                        "agent_action": branch.get("action", {}),
+                        "business_state_before": branch.get("business_state_before", {}),
+                        "business_state_after": branch.get("business_state_after", {}),
+                        "business_state_delta": branch.get("business_delta", {}),
+                        "belief_state_before": rr.get("belief_state_before", {}),
+                        "belief_state_after": branch.get("belief_state_after", {}),
+                        "tool_result": branch.get("tool_result", {}),
+                        "tool_verification": branch.get("tool_verification", {}),
+                        "sop_verification": branch.get("sop_verification", {}),
+                        "goal_progress": branch.get("goal_progress", 0.0),
+                        "business_risk": 0.0,
+                        "done": False,
+                        "success": False,
+                        "goal": "",
+                        "dialogue_history": [],
+                        "agent_visible_business_state": branch.get("business_state_before", {}),
                     })
             write_jsonl(wm_replay_records, str(round_dir / "wm_replay_transitions.jsonl"))
 
@@ -929,6 +1061,34 @@ class CoEvolutionRunner:
                     self.all_round_metrics.insert(rid, json.load(f))
 
         print(f"Resuming from round {resume_from_round}")
+
+    def _collect_online_gate_records(
+        self,
+        train_records: list[dict],
+        offline_gate_records: list[dict],
+    ) -> list[dict]:
+        online_gate = []
+        for r in train_records:
+            planning_trace = r.get("planning_trace")
+            if planning_trace and planning_trace.get("selection_source") not in (None, "single_action"):
+                online_gate.append({
+                    "task_id": r.get("task_id", ""),
+                    "step_id": r.get("step_id", 0),
+                    "selection_source": planning_trace.get("selection_source"),
+                    "selected_candidate_id": planning_trace.get("selected_candidate_id"),
+                    "regeneration_count": planning_trace.get("regeneration_count", 0),
+                    "decision": (
+                        "accept_prediction" if planning_trace.get("selection_source") == "low_disagreement_accept"
+                        else "require_replay" if planning_trace.get("selection_source") == "replay_verified"
+                        else "reject_or_regenerate" if planning_trace.get("selection_source") == "rejected"
+                        else "safe_fallback"
+                    ),
+                    "total_disagreement": 0.0,
+                    "source": "online_planner",
+                })
+        if online_gate:
+            return online_gate
+        return offline_gate_records
 
     def _has_previous_wm_checkpoint(self, round_id: int) -> bool:
         if round_id == 0:

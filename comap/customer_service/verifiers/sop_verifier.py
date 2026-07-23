@@ -7,6 +7,61 @@ import yaml
 from ..schemas import AgentAction, BusinessState, VerificationResult
 
 
+DEFAULT_RETAIL_SOP_RULES: dict[str, Any] = {
+    "query_order": {
+        "preconditions": {"identity_verified": True},
+    },
+    "cancel_order": {
+        "preconditions": {
+            "identity_verified": True,
+            "order_status": {"in": ["pending", "processing"]},
+        },
+    },
+    "check_return_eligibility": {
+        "preconditions": {"identity_verified": True},
+    },
+    "issue_refund": {
+        "preconditions": {
+            "identity_verified": True,
+            "return_status": {"in": ["received", "approved"]},
+        },
+    },
+    "verify_customer": {
+        "preconditions": {},
+    },
+}
+
+TAU3_RETAIL_SOP_RULES: dict[str, Any] = {
+    "get_user_details": {"preconditions": {}},
+    "get_order_details": {"preconditions": {}},
+    "get_product_details": {"preconditions": {}},
+    "list_all_product_types": {"preconditions": {}},
+    "find_user_id_by_name_zip": {"preconditions": {}},
+    "find_user_id_by_email": {"preconditions": {}},
+    "cancel_pending_order": {
+        "preconditions": {"order_status": {"in": ["pending", "processing"]}},
+    },
+    "modify_pending_order_items": {
+        "preconditions": {"order_status": {"in": ["pending", "processing"]}},
+    },
+    "modify_pending_order_address": {
+        "preconditions": {"order_status": {"in": ["pending", "processing"]}},
+    },
+    "modify_pending_order_payment": {
+        "preconditions": {"order_status": {"in": ["pending", "processing"]}},
+    },
+    "exchange_delivered_order_items": {
+        "preconditions": {"order_status": {"in": ["delivered"]}},
+    },
+    "return_delivered_order_items": {
+        "preconditions": {"order_status": {"in": ["delivered"]}},
+    },
+    "modify_user_address": {"preconditions": {}},
+    "calculate": {"preconditions": {}},
+    "transfer_to_human_agents": {"preconditions": {}},
+}
+
+
 class SOPVerifier:
     def __init__(self, rules: Optional[dict[str, Any]] = None, rules_path: Optional[str] = None):
         if rules is not None:
@@ -15,7 +70,7 @@ class SOPVerifier:
             with open(rules_path, "r", encoding="utf-8") as f:
                 self._rules = yaml.safe_load(f)
         else:
-            self._rules = {}
+            self._rules = dict(DEFAULT_RETAIL_SOP_RULES)
 
     @property
     def rules(self) -> dict[str, Any]:

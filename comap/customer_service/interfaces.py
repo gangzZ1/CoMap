@@ -22,9 +22,16 @@ def build_environment(env_config: dict[str, Any]):
     if env_type == "mock_retail":
         from integrations.mock_retail.environment import MockRetailEnvironment
         return MockRetailEnvironment()
+    elif env_type == "tau3_retail":
+        from integrations.tau3.tau3_retail_environment import Tau3RetailEnvironment
+        return Tau3RetailEnvironment()
     elif env_type == "tau3":
-        from integrations.tau3.environment_adapter import Tau3EnvironmentAdapter
-        return Tau3EnvironmentAdapter()
+        try:
+            from integrations.tau3.environment_adapter import Tau3EnvironmentAdapter
+            return Tau3EnvironmentAdapter()
+        except ImportError:
+            from integrations.tau3.tau3_retail_environment import Tau3RetailEnvironment
+            return Tau3RetailEnvironment()
     else:
         raise ValueError(f"Unknown environment type: {env_type}")
 

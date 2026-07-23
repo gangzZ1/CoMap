@@ -73,6 +73,8 @@ def _execute_complete_turn(
     task_id: str,
     customer_id: str,
     intent: Optional[str] = None,
+    tool_schemas: Optional[dict[str, dict[str, Any]]] = None,
+    sop_rules: Optional[dict[str, Any]] = None,
 ) -> ReplayBranchResult:
     action, parse_error = parse_agent_action(json.dumps(action_dict))
     if parse_error:
@@ -114,7 +116,7 @@ def _execute_complete_turn(
         next_user_act = classify_user_act(user_response) if user_response else ("end_dialogue" if user_simulator.is_finished else "unknown")
 
     belief_before = BeliefState(**belief_state) if isinstance(belief_state, dict) else belief_state
-    tracker = BeliefTracker(tool_schemas={}, sop_rules=[])
+    tracker = BeliefTracker(tool_schemas=tool_schemas or {}, sop_rules=sop_rules or {})
     belief = tracker.update(belief_before, user_utterance=user_response, tool_result=tool_result if action.tool_call else None, intent=intent)
     belief_state_after = belief.model_dump()
 
@@ -182,6 +184,8 @@ def compare_actions_from_same_snapshot(
     min_progress_gain: float = 0.0,
     require_strict_improvement: bool = True,
     high_risk_tools: Optional[list[str]] = None,
+    tool_schemas: Optional[dict[str, dict[str, Any]]] = None,
+    sop_rules: Optional[dict[str, Any]] = None,
 ) -> CounterfactualReplayResult:
     if high_risk_tools is None:
         high_risk_tools = ["cancel_order", "issue_refund"]
@@ -191,12 +195,17 @@ def compare_actions_from_same_snapshot(
     snapshot.restore(env, user_simulator)
     belief_state = copy.deepcopy(snapshot.belief_state)
     dialogue_history = copy.deepcopy(snapshot.dialogue_history)
-    intent = snapshot.belief_state.get("intent") if isinstance(snapshot.belief_state, dict) else None
+    if isinstance(snapshot.belief_state, dict):
+        intent = snapshot.belief_state.get("intent")
+    elif hasattr(snapshot.belief_state, "intent"):
+        intent = snapshot.belief_state.intent
+    else:
+        intent = None
 
     original_result = _execute_complete_turn(
         original_action, env, user_simulator, belief_state, dialogue_history,
         tool_verifier, sop_verifier, goal_conditions, task_id, customer_id,
-        intent=intent,
+        intent=intent, tool_schemas=tool_schemas, sop_rules=sop_rules,
     )
     state_hash_after_original = original_result.state_hash_after
 
@@ -213,7 +222,7 @@ def compare_actions_from_same_snapshot(
     correction_result = _execute_complete_turn(
         correction_action, env, user_simulator, belief_state, dialogue_history,
         tool_verifier, sop_verifier, goal_conditions, task_id, customer_id,
-        intent=intent,
+        intent=intent, tool_schemas=tool_schemas, sop_rules=sop_rules,
     )
     state_hash_after_correction = correction_result.state_hash_after
 

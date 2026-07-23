@@ -91,7 +91,16 @@ def train_world_model(
 
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, collate_fn=collate_fn)
     optimizer = AdamW(model.parameters(), lr=learning_rate)
-    scheduler = LambdaLR(optimizer, lr_lambda=lambda step: 1.0)
+    total_steps = epochs * len(train_loader) // gradient_accumulation_steps
+    warmup_steps = max(1, total_steps // 10)
+
+    def _lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step) / float(max(1, warmup_steps))
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return max(0.05, 1.0 - 0.5 * progress)
+
+    scheduler = LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
     trainer_state = WorldModelTrainerState()
     trainer_state.total_epochs = epochs

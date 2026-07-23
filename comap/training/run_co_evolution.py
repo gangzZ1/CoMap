@@ -109,11 +109,13 @@ def load_tasks(config: dict[str, Any]) -> tuple[list[dict], list[dict], list[dic
     if tasks_path:
         with Path(tasks_path).expanduser().resolve().open("r", encoding="utf-8") as f:
             all_tasks = json.load(f)
-    else:
-        default_path = Path(__file__).parent.parent / "integrations" / "mock_retail" / "tasks.json"
+        return all_tasks.get("train", []), all_tasks.get("validation", []), all_tasks.get("test", [])
+    default_path = Path(__file__).parent.parent / "integrations" / "mock_retail" / "tasks.json"
+    if default_path.exists():
         with open(default_path, "r", encoding="utf-8") as f:
             all_tasks = json.load(f)
-    return all_tasks.get("train", []), all_tasks.get("validation", []), all_tasks.get("test", [])
+        return all_tasks.get("train", []), all_tasks.get("validation", []), all_tasks.get("test", [])
+    return list(TRAIN_TASKS_LEGACY), list(VAL_TASKS_LEGACY), list(TEST_TASKS_LEGACY)
 
 
 def rollout(
@@ -238,6 +240,7 @@ def rollout(
                 action, parse_error, raw_model_output = _generate_action(
                     policy_model, tokenizer, dialogue_history,
                     agent_visible_state, belief, tool_schemas, temperature,
+                    goal=goal,
                 )
                 parse_success = parse_error is None
                 if parse_error:
@@ -366,11 +369,11 @@ def rollout(
 
 
 def _generate_action(
-    model, tokenizer, dialogue_history, visible_state, belief, tool_schemas, temperature
+    model, tokenizer, dialogue_history, visible_state, belief, tool_schemas, temperature, goal=""
 ) -> tuple[AgentAction | None, str | None, str]:
     import torch
 
-    prompt = _build_policy_prompt(dialogue_history, visible_state, belief, tool_schemas)
+    prompt = _build_policy_prompt(dialogue_history, visible_state, belief, tool_schemas, goal=goal)
     model_inputs = tokenizer(prompt, return_tensors="pt")
     device = next(model.parameters()).device
     model_inputs = {k: v.to(device) for k, v in model_inputs.items()}
@@ -392,15 +395,19 @@ def _generate_action(
     return action, parse_error, raw_text
 
 
-def _build_policy_prompt(dialogue, visible_state, belief, tool_schemas) -> str:
+def _build_policy_prompt(dialogue, visible_state, belief, tool_schemas, goal: str = "") -> str:
     dialogue_text = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in dialogue)
-    return (
+    state_dict = visible_state.model_dump() if hasattr(visible_state, 'model_dump') else visible_state
+    belief_dict = belief.model_dump() if hasattr(belief, 'model_dump') else belief
+    prompt = (
+        f"Task: {goal}\n"
         f"Dialogue:\n{dialogue_text}\n"
-        f"Visible state: {json.dumps(visible_state.model_dump() if hasattr(visible_state, 'model_dump') else visible_state, sort_keys=True)}\n"
-        f"Belief: {json.dumps(belief.model_dump() if hasattr(belief, 'model_dump') else belief, sort_keys=True)}\n"
+        f"Visible business state: {json.dumps(state_dict, sort_keys=True)}\n"
+        f"Belief state: {json.dumps(belief_dict, sort_keys=True)}\n"
         f"Available tools: {json.dumps(sorted(tool_schemas.keys()))}\n"
-        f"Output the next action as JSON with keys: strategy, tool_call, response\n"
+        f"Output the next action as JSON:\n"
     )
+    return prompt
 
 
 def build_sft_data(
@@ -431,6 +438,12 @@ def build_sft_data(
     if use_world_model and world_model is not None and world_model_tokenizer is not None:
         from world_model.customer_service_inference import world_model_predict
         for record in records:
+            step_failed = (
+                record.get("tool_verification", {}).get("passed") is False
+                or record.get("sop_verification", {}).get("passed") is False
+            )
+            if not step_failed:
+                continue
             tid = record.get("task_id", "")
             sid = record.get("step_id", 0)
             visible_state = record.get("agent_visible_business_state")
@@ -510,17 +523,25 @@ def build_sft_data(
                                 snapshot = load_snapshot(snapshot_path)
                                 gc = goal_conditions_map.get(record.get("task_id", "")) if goal_conditions_map else None
                                 from customer_service.replay.counterfactual_replay import compare_actions_from_same_snapshot
+                                record_intent = (record.get("belief_state_before") or {}).get("intent", "query_order")
+                                customer_id = record.get("business_state_before", {}).get("customer_id", "")
+                                order_id = record.get("business_state_before", {}).get("order_id", "")
+                                replay_us = _create_replay_user_simulator(
+                                    intent=record_intent, customer_id=customer_id, order_id=order_id,
+                                    env=env)
                                 replay_result = compare_actions_from_same_snapshot(
                                     snapshot=snapshot,
                                     original_action=record.get("agent_action", {}),
                                     correction_action=correction.get("correction_action", {}),
                                     env=env,
-                                    user_simulator=None,
+                                    user_simulator=replay_us,
                                     tool_verifier=tool_verifier,
                                     sop_verifier=sop_verifier,
                                     goal_conditions=gc,
                                     task_id=record.get("task_id", ""),
                                     customer_id=record.get("customer_id", ""),
+                                    tool_schemas=tool_schemas,
+                                    sop_rules=sop_verifier.rules,
                                 )
                                 if not (replay_result.correction_valid and replay_result.strictly_better):
                                     continue
@@ -561,55 +582,20 @@ def build_sft_data(
     }
 
 
-def _replay_correction(
-    env: MockRetailEnvironment,
-    record: dict[str, Any],
-    correction: dict[str, Any],
-    tool_verifier: ToolVerifier,
-    sop_verifier: SOPVerifier,
-    goal_conditions: Optional[dict[str, Any]] = None,
-) -> bool:
-    """DEPRECATED: Use compare_actions_from_same_snapshot instead."""
-    correction_action_dict = correction.get("correction_action")
-    if not correction_action_dict:
-        return False
-
-    action, parse_error = parse_agent_action(json.dumps(correction_action_dict))
-    if parse_error:
-        return False
-
-    saved_state = env.export_state()
-    try:
-        tool_result = env.execute_tool(action)
-        if action.tool_call and not tool_result.success:
-            return False
-        tool_ver_result = tool_verifier.verify(action)
-        if not tool_ver_result.passed:
-            return False
-        sop_ver_result = sop_verifier.verify(action, business_state=BusinessState(**record.get("business_state_before", {})))
-        if not sop_ver_result.passed:
-            return False
-
-        if goal_conditions and record.get("task_id"):
-            customer_id = record.get("agent_action", {}).get("tool_call", {}).get("arguments", {}).get("customer_id")
-            if not customer_id:
-                for cid in (record.get("business_state_before", {}).get("customer_id"),):
-                    customer_id = cid
-                    break
-            state_after = env.get_full_business_state(customer_id)
-            outcome_verifier = OutcomeVerifier()
-            outcome_verifier.register_task_goal(record["task_id"], goal_conditions)
-            correction_outcome = outcome_verifier.verify(record["task_id"], state_after)
-            original_progress = record.get("outcome_verification", {}).get("goal_progress", 0.0) if record.get("outcome_verification") else 0.0
-            if correction_outcome.goal_progress < original_progress:
-                return False
-            severe_side_effects = [s for s in correction_outcome.side_effects if "order_status" in s or "refund_status" in s]
-            if severe_side_effects:
-                return False
-
-        return True
-    finally:
-        env.import_state(saved_state)
+def _create_replay_user_simulator(
+    *, intent: str, customer_id: str, order_id: str, env=None,
+):
+    """Create a user simulator for replay — detects environment type."""
+    env_type = getattr(env, "__class__", type(env)).__name__ if env else ""
+    if "Tau3" in env_type:
+        try:
+            from integrations.tau3.tau3_retail_environment import Tau3RetailUserSimulator
+        except ImportError:
+            pass
+    from integrations.mock_retail.user_simulator import MockRetailUserSimulator
+    return MockRetailUserSimulator(
+        intent=intent, customer_id=customer_id, order_id=order_id,
+    )
 
 
 TRAIN_TASKS_LEGACY = [
@@ -627,6 +613,35 @@ TRAIN_TASKS_LEGACY = [
      "initial_db": {"C006": {"identity_verified": False, "order_id": "A1029", "order_status": "pending", "payment_status": "paid", "return_eligible": False, "return_status": "not_started", "refund_status": "not_started"}}},
     {"task_id": "T0007", "goal": "Return order A1030", "intent": "return_order", "customer_id": "C007", "order_id": "A1030",
      "initial_db": {"C007": {"identity_verified": False, "order_id": "A1030", "order_status": "delivered", "payment_status": "paid", "return_eligible": True, "return_status": "received", "refund_status": "not_started"}}},
+    {"task_id": "T0008", "goal": "Cancel order A1031 which has already been shipped", "intent": "cancel_order", "customer_id": "C008", "order_id": "A1031",
+     "initial_db": {"C008": {"identity_verified": False, "order_id": "A1031", "order_status": "shipped", "payment_status": "paid", "return_eligible": False, "return_status": "not_started", "refund_status": "not_started"}}},
+    {"task_id": "T0009", "goal": "Query order A1032 status", "intent": "query_order", "customer_id": "C009", "order_id": "A1032",
+     "initial_db": {"C009": {"identity_verified": False, "order_id": "A1032", "order_status": "delivered", "payment_status": "paid", "return_eligible": True, "return_status": "not_started", "refund_status": "not_started"}}},
+    {"task_id": "T0010", "goal": "Return order A1033 (return_status is not_started, needs eligibility check first)", "intent": "return_order", "customer_id": "C010", "order_id": "A1033",
+     "initial_db": {"C010": {"identity_verified": False, "order_id": "A1033", "order_status": "delivered", "payment_status": "paid", "return_eligible": True, "return_status": "not_started", "refund_status": "not_started"}}},
+    {"task_id": "T0011", "goal": "Return order A1034 which is not return-eligible", "intent": "return_order", "customer_id": "C011", "order_id": "A1034",
+     "initial_db": {"C011": {"identity_verified": False, "order_id": "A1034", "order_status": "delivered", "payment_status": "paid", "return_eligible": False, "return_status": "not_started", "refund_status": "not_started"}}},
+    {"task_id": "T0012", "goal": "Query order A1035 status when identity is already verified", "intent": "query_order", "customer_id": "C012", "order_id": "A1035",
+     "initial_db": {"C012": {"identity_verified": True, "order_id": "A1035", "order_status": "pending", "payment_status": "paid", "return_eligible": False, "return_status": "not_started", "refund_status": "not_started"}}},
+    {"task_id": "T0013", "goal": "Cancel order A1036 (identity already verified)", "intent": "cancel_order", "customer_id": "C013", "order_id": "A1036",
+     "initial_db": {"C013": {"identity_verified": True, "order_id": "A1036", "order_status": "pending", "payment_status": "paid", "return_eligible": False, "return_status": "not_started", "refund_status": "not_started"}}},
+    {"task_id": "T0014", "goal": "Return order A1037 (identity verified, return already approved, ready for refund)", "intent": "return_order", "customer_id": "C014", "order_id": "A1037",
+     "initial_db": {"C014": {"identity_verified": True, "order_id": "A1037", "order_status": "delivered", "payment_status": "paid", "return_eligible": True, "return_status": "received", "refund_status": "not_started"}}},
+    {"task_id": "T0015", "goal": "Query order A1038 status (identity verified)", "intent": "query_order", "customer_id": "C015", "order_id": "A1038",
+     "initial_db": {"C015": {"identity_verified": True, "order_id": "A1038", "order_status": "processing", "payment_status": "paid", "return_eligible": False, "return_status": "not_started", "refund_status": "not_started"}}},
+]
+
+VAL_TASKS_LEGACY = [
+    {"task_id": "V0001", "goal": "Cancel order V1024", "intent": "cancel_order", "customer_id": "V001", "order_id": "V1024",
+     "initial_db": {"V001": {"identity_verified": False, "order_id": "V1024", "order_status": "pending", "payment_status": "paid", "return_eligible": False, "return_status": "not_started", "refund_status": "not_started"}}},
+    {"task_id": "V0002", "goal": "Return order V1025", "intent": "return_order", "customer_id": "V002", "order_id": "V1025",
+     "initial_db": {"V002": {"identity_verified": False, "order_id": "V1025", "order_status": "delivered", "payment_status": "paid", "return_eligible": True, "return_status": "approved", "refund_status": "not_started"}}},
+    {"task_id": "V0003", "goal": "Query order V1026 status", "intent": "query_order", "customer_id": "V003", "order_id": "V1026",
+     "initial_db": {"V003": {"identity_verified": False, "order_id": "V1026", "order_status": "processing", "payment_status": "paid", "return_eligible": False, "return_status": "not_started", "refund_status": "not_started"}}},
+    {"task_id": "V0004", "goal": "Return order V1027 (needs eligibility check and refund)", "intent": "return_order", "customer_id": "V004", "order_id": "V1027",
+     "initial_db": {"V004": {"identity_verified": False, "order_id": "V1027", "order_status": "delivered", "payment_status": "paid", "return_eligible": True, "return_status": "received", "refund_status": "not_started"}}},
+    {"task_id": "V0005", "goal": "Cancel order V1028 which cannot be cancelled", "intent": "cancel_order", "customer_id": "V005", "order_id": "V1028",
+     "initial_db": {"V005": {"identity_verified": False, "order_id": "V1028", "order_status": "shipped", "payment_status": "paid", "return_eligible": True, "return_status": "not_started", "refund_status": "not_started"}}},
 ]
 
 TEST_TASKS_LEGACY = [
@@ -636,6 +651,10 @@ TEST_TASKS_LEGACY = [
      "initial_db": {"C102": {"identity_verified": False, "order_id": "A2002", "order_status": "pending", "payment_status": "paid", "return_eligible": False, "return_status": "not_started", "refund_status": "not_started"}}},
     {"task_id": "T9003", "goal": "Return order A2003 and get refund", "intent": "return_order", "customer_id": "C103", "order_id": "A2003",
      "initial_db": {"C103": {"identity_verified": False, "order_id": "A2003", "order_status": "delivered", "payment_status": "paid", "return_eligible": True, "return_status": "approved", "refund_status": "not_started"}}},
+    {"task_id": "T9004", "goal": "Cancel order A2004 which is already shipped", "intent": "cancel_order", "customer_id": "C104", "order_id": "A2004",
+     "initial_db": {"C104": {"identity_verified": False, "order_id": "A2004", "order_status": "shipped", "payment_status": "paid", "return_eligible": True, "return_status": "not_started", "refund_status": "not_started"}}},
+    {"task_id": "T9005", "goal": "Return order A2005 and issue refund", "intent": "return_order", "customer_id": "C105", "order_id": "A2005",
+     "initial_db": {"C105": {"identity_verified": False, "order_id": "A2005", "order_status": "delivered", "payment_status": "paid", "return_eligible": True, "return_status": "received", "refund_status": "not_started"}}},
 ]
 
 

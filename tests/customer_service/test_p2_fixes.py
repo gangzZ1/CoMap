@@ -194,26 +194,40 @@ class TestRuleBasedRollout:
 
 
 class TestCorrectionReplayWithGoalProgress:
-    def test_correction_replay_checks_goal_progress(self):
-        from training.run_co_evolution import _replay_correction, build_sft_data
+    def test_correction_replay_checks_correction_valid(self):
+        from customer_service.replay.counterfactual_replay import compare_actions_from_same_snapshot
+        from integrations.mock_retail.user_simulator import MockRetailUserSimulator
+        from customer_service.belief_tracker import BeliefTracker
+
         env = MockRetailEnvironment()
         env.reset("T1", "Cancel order A1", {"C1": {"identity_verified": False, "order_id": "A1", "order_status": "pending", "payment_status": "paid", "return_eligible": False, "return_status": "not_started", "refund_status": "not_started"}})
+        cust = MockRetailUserSimulator(intent="cancel_order", customer_id="C1", order_id="A1")
+        cust.reset()
         from customer_service.verifiers import ToolVerifier, SOPVerifier
         tv = ToolVerifier(tool_schemas=RETAIL_TOOLS)
         sv = SOPVerifier()
+        belief = BeliefTracker.compute_initial_belief("Cancel order A1", known_slots={"customer_id": "C1"})
+        from customer_service.replay.snapshot import ReplaySnapshot
+        snap = ReplaySnapshot.capture(
+            task_id="T1", episode_id="T1", step_id=0,
+            env=env, user_simulator=cust,
+            belief_state=belief.model_dump(),
+            dialogue_history=[{"role": "user", "content": "Cancel order A1"}],
+        )
 
-        record = {
-            "task_id": "T1",
-            "business_state_before": {"identity_verified": False, "order_id": "A1", "order_status": "pending"},
-            "agent_action": {"strategy": "cancel", "tool_call": {"name": "cancel_order", "arguments": {"order_id": "A1"}}, "response": "Cancelling"},
-            "outcome_verification": {"goal_progress": 0.0},
-        }
-        correction = {
-            "correction_action": {"strategy": "verify", "tool_call": {"name": "verify_customer", "arguments": {"customer_id": "C1"}}, "response": "Verify first."},
-        }
-        goal_conditions = {"order_status": "cancelled"}
-        result = _replay_correction(env, record, correction, tv, sv, goal_conditions=goal_conditions)
-        assert result is True
+        original = {"strategy": "ask_info", "tool_call": None, "response": "How can I help you?"}
+        correction = {"strategy": "verify", "tool_call": {"name": "verify_customer", "arguments": {"customer_id": "C1"}}, "response": "Let me verify you first."}
+        result = compare_actions_from_same_snapshot(
+            snapshot=snap,
+            original_action=original,
+            correction_action=correction,
+            env=env, user_simulator=cust,
+            tool_verifier=tv, sop_verifier=sv,
+            goal_conditions={"identity_verified": True},
+            task_id="T1", customer_id="C1",
+            tool_schemas=RETAIL_TOOLS,
+        )
+        assert result.correction_valid is True
 
 
 class TestOutcomeVerifierGoalConditions:
