@@ -48,7 +48,7 @@ class TestTaskIdNonOverlap:
 
     def test_tasks_json_no_overlap(self):
         env = MockRetailEnvironment()
-        default_path = Path(__file__).parent.parent.parent / "comap" / "integrations" / "mock_retail" / "tasks.json"
+        default_path = Path(__file__).parent.parent.parent / "cc" / "integrations" / "mock_retail" / "tasks.json"
         if default_path.exists():
             with open(default_path, "r", encoding="utf-8") as f:
                 all_tasks = json.load(f)
@@ -179,7 +179,7 @@ class TestComparisonTable:
 
 class TestFullCoevolutionConfig:
     def test_config_loads(self):
-        config_path = Path(__file__).parent.parent.parent / "comap" / "training" / "configs" / "mock_retail_full_coevolution_smoke.yaml"
+        config_path = Path(__file__).parent.parent.parent / "cc" / "training" / "configs" / "mock_retail_full_coevolution_smoke.yaml"
         if not config_path.exists():
             pytest.skip("Config not found")
         config = load_config(config_path)
@@ -190,7 +190,7 @@ class TestFullCoevolutionConfig:
         assert config["experiment"]["num_rounds"] >= 2
 
     def test_experiment_configs_valid_yaml(self):
-        configs_dir = Path(__file__).parent.parent.parent / "comap" / "training" / "configs" / "experiments"
+        configs_dir = Path(__file__).parent.parent.parent / "cc" / "training" / "configs" / "experiments"
         if not configs_dir.exists():
             pytest.skip("Experiments dir not found")
         for cfg_file in configs_dir.glob("*.yaml"):
@@ -199,7 +199,7 @@ class TestFullCoevolutionConfig:
             assert "experiment" in config, f"{cfg_file.name} missing experiment"
 
     def test_full_coevolution_config_features(self):
-        config_path = Path(__file__).parent.parent.parent / "comap" / "training" / "configs" / "experiments" / "full_coevolution.yaml"
+        config_path = Path(__file__).parent.parent.parent / "cc" / "training" / "configs" / "experiments" / "full_coevolution.yaml"
         if not config_path.exists():
             pytest.skip("Config not found")
         config = load_config(config_path)
@@ -210,7 +210,7 @@ class TestFullCoevolutionConfig:
         assert config["experiment"]["num_rounds"] >= 2
 
     def test_non_coevolution_configs_have_multi_round_false(self):
-        configs_dir = Path(__file__).parent.parent.parent / "comap" / "training" / "configs" / "experiments"
+        configs_dir = Path(__file__).parent.parent.parent / "cc" / "training" / "configs" / "experiments"
         if not configs_dir.exists():
             pytest.skip("Experiments dir not found")
         for cfg_file in configs_dir.glob("*.yaml"):

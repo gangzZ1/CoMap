@@ -4,7 +4,7 @@ import yaml
 from pathlib import Path
 
 
-CONFIGS_DIR = Path(__file__).parent.parent.parent / "comap" / "training" / "configs"
+CONFIGS_DIR = Path(__file__).parent.parent.parent / "cc" / "training" / "configs"
 EXPERIMENTS_DIR = CONFIGS_DIR / "experiments"
 
 

@@ -1,4 +1,4 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent / "comap"))
+sys.path.insert(0, str(Path(__file__).parent / "cc"))

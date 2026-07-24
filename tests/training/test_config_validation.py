@@ -7,7 +7,7 @@ from pathlib import Path
 from coevolution.config_validation import validate_coevolution_config, validate_coevolution_config_or_raise
 
 
-CONFIGS_DIR = Path(__file__).parent.parent.parent / "comap" / "configs" / "customer_service"
+CONFIGS_DIR = Path(__file__).parent.parent.parent / "cc" / "configs" / "customer_service"
 
 
 def _make_valid_config() -> dict:

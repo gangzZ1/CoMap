@@ -231,7 +231,7 @@ def main() -> None:
 
     tasks_path = Path(args.config).parent.parent / "integrations" / "mock_retail" / "tasks.json"
     if not tasks_path.exists():
-        tasks_path = Path("comap/integrations/mock_retail/tasks.json")
+        tasks_path = Path("cc/integrations/mock_retail/tasks.json")
     with open(tasks_path, "r", encoding="utf-8") as f:
         all_tasks = json.load(f)
 

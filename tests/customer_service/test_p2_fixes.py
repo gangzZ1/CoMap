@@ -90,7 +90,7 @@ class TestMockRetailUserSimulator:
 class TestTasksJson:
     def test_tasks_file_loads(self):
         from pathlib import Path
-        tasks_path = Path("comap/integrations/mock_retail/tasks.json")
+        tasks_path = Path("cc/integrations/mock_retail/tasks.json")
         with open(tasks_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         assert "train" in data
@@ -99,28 +99,28 @@ class TestTasksJson:
 
     def test_train_20_tasks(self):
         from pathlib import Path
-        tasks_path = Path("comap/integrations/mock_retail/tasks.json")
+        tasks_path = Path("cc/integrations/mock_retail/tasks.json")
         with open(tasks_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         assert len(data["train"]) == 20
 
     def test_validation_5_tasks(self):
         from pathlib import Path
-        tasks_path = Path("comap/integrations/mock_retail/tasks.json")
+        tasks_path = Path("cc/integrations/mock_retail/tasks.json")
         with open(tasks_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         assert len(data["validation"]) == 5
 
     def test_test_5_tasks(self):
         from pathlib import Path
-        tasks_path = Path("comap/integrations/mock_retail/tasks.json")
+        tasks_path = Path("cc/integrations/mock_retail/tasks.json")
         with open(tasks_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         assert len(data["test"]) == 5
 
     def test_no_task_id_overlap(self):
         from pathlib import Path
-        tasks_path = Path("comap/integrations/mock_retail/tasks.json")
+        tasks_path = Path("cc/integrations/mock_retail/tasks.json")
         with open(tasks_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         all_ids = set()
@@ -132,7 +132,7 @@ class TestTasksJson:
 
     def test_each_task_has_required_fields(self):
         from pathlib import Path
-        tasks_path = Path("comap/integrations/mock_retail/tasks.json")
+        tasks_path = Path("cc/integrations/mock_retail/tasks.json")
         with open(tasks_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         required = {"task_id", "goal", "intent", "customer_id", "order_id", "initial_db"}
