@@ -825,7 +825,7 @@ def generate_comparison_table(all_round_metrics: list[dict[str, Any]]) -> str:
         ne = policy.get("num_episodes", 0)
         avg_s = policy.get("avg_steps", 0.0)
         jvr = policy.get("json_valid_rate", 0.0)
-        tna = policy.get("tool_name_accuracy", 0.0)
+        tna = policy.get("tool_schema_valid_rate", 0.0)
         itr = policy.get("invalid_tool_call_rate", 0.0)
         svr = policy.get("sop_violation_rate", 0.0)
         sft_total = rm.get("sft_data_stats", {}).get("total", 0)

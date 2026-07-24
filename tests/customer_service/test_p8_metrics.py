@@ -63,7 +63,7 @@ class TestComputePolicyMetrics:
         assert result["task_success_rate"] == 1.0
         assert result["goal_progress_avg"] == 1.0
         assert result["num_episodes"] == 1
-        assert result["tool_name_accuracy"] == 1.0
+        assert result["tool_schema_valid_rate"] == 1.0
 
     def test_invalid_tool_call(self):
         records = [
@@ -72,7 +72,7 @@ class TestComputePolicyMetrics:
         result = compute_policy_metrics(records)
         assert result["invalid_tool_call_rate"] == 1.0
         assert result["sop_violation_rate"] == 1.0
-        assert result["tool_name_accuracy"] == 0.0
+        assert result["tool_schema_valid_rate"] == 0.0
 
     def test_json_parse_failure(self):
         records = [
@@ -87,7 +87,7 @@ class TestComputePolicyMetrics:
         ]
         result = compute_policy_metrics(records)
         assert result["invalid_tool_call_rate"] == 0.0
-        assert result["tool_name_accuracy"] == 0.0
+        assert result["tool_schema_valid_rate"] == 0.0
 
     def test_multiple_episodes(self):
         records = [
@@ -141,15 +141,15 @@ class TestAggregateRoundMetrics:
         assert result["num_rounds"] == 0
 
     def test_single_round(self):
-        rounds = [{"round_id": 0, "policy_metrics": {"task_success_rate": 0.5, "goal_progress_avg": 0.5, "json_valid_rate": 0.8, "tool_name_accuracy": 0.9}}]
+        rounds = [{"round_id": 0, "policy_metrics": {"task_success_rate": 0.5, "goal_progress_avg": 0.5, "json_valid_rate": 0.8, "tool_schema_valid_rate": 0.9}}]
         result = aggregate_round_metrics(rounds)
         assert result["improvement"]["task_success_rate"]["delta"] == 0.0
         assert result["wm_forgetting"] is None
 
     def test_improvement_across_rounds(self):
         rounds = [
-            {"round_id": 0, "policy_metrics": {"task_success_rate": 0.2, "goal_progress_avg": 0.3, "json_valid_rate": 0.6, "tool_name_accuracy": 0.7}},
-            {"round_id": 1, "policy_metrics": {"task_success_rate": 0.6, "goal_progress_avg": 0.7, "json_valid_rate": 0.9, "tool_name_accuracy": 0.95}},
+            {"round_id": 0, "policy_metrics": {"task_success_rate": 0.2, "goal_progress_avg": 0.3, "json_valid_rate": 0.6, "tool_schema_valid_rate": 0.7}},
+            {"round_id": 1, "policy_metrics": {"task_success_rate": 0.6, "goal_progress_avg": 0.7, "json_valid_rate": 0.9, "tool_schema_valid_rate": 0.95}},
         ]
         result = aggregate_round_metrics(rounds)
         assert result["improvement"]["task_success_rate"]["delta"] == pytest.approx(0.4)
@@ -189,9 +189,9 @@ class TestAggregateMetricsScript:
 
     def test_format_summary(self):
         data = {
-            "base_metrics": {"task_success_rate": 0.2, "json_valid_rate": 0.7, "tool_name_accuracy": 0.8, "avg_steps": 8.0},
+            "base_metrics": {"task_success_rate": 0.2, "json_valid_rate": 0.7, "tool_schema_valid_rate": 0.8, "avg_steps": 8.0},
             "rounds": [
-                {"round_id": 0, "policy_metrics": {"task_success_rate": 0.5, "json_valid_rate": 0.9, "tool_name_accuracy": 0.95, "invalid_tool_call_rate": 0.05, "sop_violation_rate": 0.02, "goal_progress_avg": 0.6, "avg_steps": 7.0}, "sft_data_stats": {"total": 20}, "cost_metrics": {"wm_training_hours": 0.5, "policy_training_hours": 0.25, "correction_replay_pass_rate": 0.7}},
+                {"round_id": 0, "policy_metrics": {"task_success_rate": 0.5, "json_valid_rate": 0.9, "tool_schema_valid_rate": 0.95, "invalid_tool_call_rate": 0.05, "sop_violation_rate": 0.02, "goal_progress_avg": 0.6, "avg_steps": 7.0}, "sft_data_stats": {"total": 20}, "cost_metrics": {"wm_training_hours": 0.5, "policy_training_hours": 0.25, "correction_replay_pass_rate": 0.7}},
             ],
         }
         report = format_summary(data)

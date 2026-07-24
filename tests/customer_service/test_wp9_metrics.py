@@ -72,8 +72,8 @@ class TestComputeEffectMetrics:
         ]
         result = compute_effect_metrics(records)
         assert result["task_success_rate"] == 1.0
-        assert result["tool_name_accuracy"] == 1.0
-        assert result["tool_arg_exact_match"] == 1.0
+        assert result["tool_schema_valid_rate"] == 1.0
+        assert result["tool_execution_success_rate"] == 1.0
         assert result["goal_progress_avg"] == 1.0
         assert result["avg_turns"] == 1.0
         assert result["irreversible_side_effect_rate"] == 0.0
@@ -96,7 +96,7 @@ class TestComputeEffectMetrics:
         result = compute_effect_metrics(records)
         assert result["invalid_tool_call_rate"] == 1.0
         assert result["sop_violation_rate"] == 1.0
-        assert result["tool_name_accuracy"] == 0.0
+        assert result["tool_schema_valid_rate"] == 0.0
 
     def test_irreversible_side_effect(self):
         records = [

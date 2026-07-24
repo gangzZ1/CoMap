@@ -1104,19 +1104,25 @@ class CoEvolutionRunner:
         for r in train_records:
             planning_trace = r.get("planning_trace")
             if planning_trace and planning_trace.get("selection_source") not in (None, "single_action"):
+                # P1-02: Read real disagreement from planning_trace
+                sid = planning_trace.get("selected_candidate_id", "")
+                disagreements = planning_trace.get("disagreements", {})
+                real_disag = disagreements.get(sid, {})
+                total_disag_val = real_disag.get("total_disagreement", 0.0) if isinstance(real_disag, dict) else 0.0
+
                 online_gate.append({
                     "task_id": r.get("task_id", ""),
                     "step_id": r.get("step_id", 0),
                     "selection_source": planning_trace.get("selection_source"),
-                    "selected_candidate_id": planning_trace.get("selected_candidate_id"),
+                    "selected_candidate_id": sid,
                     "regeneration_count": planning_trace.get("regeneration_count", 0),
-                    "decision": (
+                    "gate_decision": (  # P1-01: unified field name
                         "accept_prediction" if planning_trace.get("selection_source") == "low_disagreement_accept"
                         else "require_replay" if planning_trace.get("selection_source") == "replay_verified"
                         else "reject_or_regenerate" if planning_trace.get("selection_source") == "rejected"
                         else "safe_fallback"
                     ),
-                    "total_disagreement": 0.0,
+                    "total_disagreement": total_disag_val,
                     "source": "online_planner",
                 })
         if online_gate:

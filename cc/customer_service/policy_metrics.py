@@ -18,9 +18,9 @@ def compute_policy_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
 def _empty_metrics() -> dict[str, Any]:
     return {
         "json_valid_rate": 0.0,
-        "tool_name_accuracy": 0.0,
-        "tool_arg_exact_match": 0.0,
-        "tool_arg_slot_f1": 0.0,
+        "tool_schema_valid_rate": 0.0,
+        "tool_execution_success_rate": 0.0,
+        "tool_precondition_pass_rate": 0.0,
         "invalid_tool_call_rate": 0.0,
         "sop_violation_rate": 0.0,
         "task_success_rate": 0.0,
@@ -91,9 +91,9 @@ def _compute_step_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "json_valid_rate": json_valid / max(total, 1),
-        "tool_name_accuracy": tool_name_accuracy,
-        "tool_arg_exact_match": tool_arg_exact_match,
-        "tool_arg_slot_f1": tool_arg_slot_f1,
+        "tool_schema_valid_rate": tool_name_accuracy,
+        "tool_execution_success_rate": tool_arg_exact_match,
+        "tool_precondition_pass_rate": tool_arg_slot_f1,
         "invalid_tool_call_rate": invalid_tool_rate,
         "sop_violation_rate": sop_violation_rate,
         "transfer_to_human_rate": transfer_to_human / max(total, 1),
@@ -400,9 +400,9 @@ def compute_effect_metrics(records: list[dict[str, Any]], val_records: list[dict
 
     return {
         "task_success_rate": success_count / num_episodes,
-        "tool_name_accuracy": tool_name_correct / max(tool_call_steps, 1),
-        "tool_arg_exact_match": tool_arg_em / max(tool_call_steps, 1),
-        "tool_arg_slot_f1": tool_arg_f1_total / max(tool_call_steps, 1),
+        "tool_schema_valid_rate": tool_name_correct / max(tool_call_steps, 1),
+        "tool_execution_success_rate": tool_arg_em / max(tool_call_steps, 1),
+        "tool_precondition_pass_rate": tool_arg_f1_total / max(tool_call_steps, 1),
         "invalid_tool_call_rate": invalid_tool_calls / max(len(source), 1),
         "sop_violation_rate": sop_violations / max(len(source), 1),
         "goal_progress_avg": total_goal_progress / num_episodes,
@@ -416,9 +416,9 @@ def compute_effect_metrics(records: list[dict[str, Any]], val_records: list[dict
 def _empty_effect_metrics() -> dict[str, Any]:
     return {
         "task_success_rate": 0.0,
-        "tool_name_accuracy": 0.0,
-        "tool_arg_exact_match": 0.0,
-        "tool_arg_slot_f1": 0.0,
+        "tool_schema_valid_rate": 0.0,
+        "tool_execution_success_rate": 0.0,
+        "tool_precondition_pass_rate": 0.0,
         "invalid_tool_call_rate": 0.0,
         "sop_violation_rate": 0.0,
         "goal_progress_avg": 0.0,
@@ -539,7 +539,7 @@ def aggregate_round_metrics(
     last = all_round_metrics[-1].get("policy_metrics", {})
 
     improvement = {}
-    for key in ["task_success_rate", "goal_progress_avg", "json_valid_rate", "tool_name_accuracy"]:
+    for key in ["task_success_rate", "goal_progress_avg", "json_valid_rate", "tool_schema_valid_rate"]:
         v_first = first.get(key, 0.0)
         v_last = last.get(key, 0.0)
         improvement[key] = {
