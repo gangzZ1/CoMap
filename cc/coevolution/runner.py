@@ -689,12 +689,22 @@ class CoEvolutionRunner:
                     from customer_service.replay.snapshot import load_snapshot
                     from customer_service.replay.counterfactual_replay import compare_actions_from_same_snapshot
 
-                    snapshot_path = round_dir / "train_rollout" / "replay_snapshots" / f"{record['snapshot_id']}.json"
-                    if not snapshot_path.exists():
-                        snapshot_path = round_dir / "replay_snapshots" / f"{record['snapshot_id']}.json"
-                    if not snapshot_path.exists():
+                    # P0-11: Use exact snapshot_path from trajectory record, never guess
+                    candidate_paths = []
+                    if record.get("snapshot_path"):
+                        candidate_paths.append(Path(record["snapshot_path"]))
+                    if not candidate_paths or not candidate_paths[0].exists():
+                        # Record rejection reason — cannot replay without snapshot
+                        replay_records.append({
+                            "task_id": record.get("task_id", ""),
+                            "step_id": record.get("step_id", 0),
+                            "snapshot_id": record.get("snapshot_id", ""),
+                            "strictly_better": False,
+                            "rejection_reasons": ["snapshot_file_not_found"],
+                        })
                         continue
 
+                    snapshot_path = candidate_paths[0]
                     snapshot = load_snapshot(snapshot_path)
                     correction_action = None
                     if use_planning and policy_model is not None and policy_tokenizer is not None:
@@ -738,26 +748,14 @@ class CoEvolutionRunner:
                             "reward_gain": replay_result.reward_gain,
                             "risk_delta": replay_result.risk_delta,
                             "rejection_reasons": replay_result.rejection_reasons,
+                            "original_branch": replay_result.original.to_dict() if hasattr(replay_result, "original") else {},
+                            "correction_branch": replay_result.correction.to_dict() if hasattr(replay_result, "correction") else {},
                         })
                         if replay_result.strictly_better:
                             record.setdefault("_replay_verified_correction", correction_action)
                             record.setdefault("_replay_result", {
                                 "progress_gain": replay_result.progress_gain,
                                 "reward_gain": replay_result.reward_gain,
-                            })
-                            replay_records.append({
-                                "task_id": record.get("task_id", ""),
-                                "step_id": record.get("step_id", 0),
-                                "snapshot_id": record.get("snapshot_id", ""),
-                                "original_action": action,
-                                "correction_action": correction_action,
-                                "strictly_better": replay_result.strictly_better,
-                                "progress_gain": replay_result.progress_gain,
-                                "reward_gain": replay_result.reward_gain,
-                                "risk_delta": replay_result.risk_delta,
-                                "rejection_reasons": replay_result.rejection_reasons,
-                                "original_branch": replay_result.original.to_dict(),
-                                "correction_branch": replay_result.correction.to_dict(),
                             })
 
         if gate_records:
@@ -766,7 +764,11 @@ class CoEvolutionRunner:
             write_jsonl(replay_records, str(round_dir / "replay_results.jsonl"))
             wm_replay_records = []
             for rr in replay_records:
-                for branch_key, source in [("original", "original_branch"), ("correction", "correction_branch")]:
+                # P0-12: Correct branch key names — use actual dict keys
+                for branch_key, transition_source in [
+                    ("original_branch", "counterfactual_original"),
+                    ("correction_branch", "counterfactual_correction"),
+                ]:
                     branch = rr.get(branch_key, {})
                     if not branch:
                         continue
@@ -774,7 +776,7 @@ class CoEvolutionRunner:
                         "task_id": rr.get("task_id", ""),
                         "episode_id": rr.get("task_id", ""),
                         "step_id": rr.get("step_id", 0),
-                        "transition_source": source,
+                        "transition_source": transition_source,
                         "environment_verified": True,
                         "sample_weight": 0.5,
                         "agent_action": branch.get("action", {}),

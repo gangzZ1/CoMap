@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib as _hashlib
 import json
 import time
 from pathlib import Path
@@ -224,12 +225,17 @@ def rollout(
                 parse_success = parse_error is None
                 if parse_error:
                     action = action_parser.format_error_action(parse_error)
-                step_planning_trace = {
+                # P0-10: Compute selected_action_hash before execution
+                selected_action_json = json.dumps(selected_action_dict, sort_keys=True)
+                selected_action_hash_val = _hashlib.sha256(selected_action_json.encode("utf-8")).hexdigest()[:16]
+
+                step_planning_trace = planning_result.to_dict() if hasattr(planning_result, "to_dict") else {
                     "candidates": [c.to_dict() for c in planning_result.candidates],
                     "selected_candidate_id": planning_result.selected_candidate_id,
                     "selection_source": planning_result.selection_source,
                     "regeneration_count": planning_result.regeneration_count,
                 }
+                step_planning_trace["selected_action_hash"] = selected_action_hash_val
                 step_candidate_actions = [c.to_dict() for c in planning_result.candidates]
                 step_selected_candidate_id = planning_result.selected_candidate_id
                 step_selection_source = planning_result.selection_source
@@ -255,6 +261,19 @@ def rollout(
 
             tool_result_obj = env.execute_tool(action)
             tool_result = tool_result_obj.model_dump()
+
+            # P0-10: Compute executed_action_hash and assert match with selected
+            executed_action_dict = action.model_dump() if action else {}
+            executed_action_json = json.dumps(executed_action_dict, sort_keys=True)
+            executed_action_hash_val = _hashlib.sha256(executed_action_json.encode("utf-8")).hexdigest()[:16]
+
+            if step_planning_trace and step_planning_trace.get("selected_action_hash"):
+                if executed_action_hash_val != step_planning_trace["selected_action_hash"]:
+                    import logging as _logging
+                    _logging.getLogger(__name__).error(
+                        "executed_action_hash mismatch: selected=%s executed=%s",
+                        step_planning_trace["selected_action_hash"], executed_action_hash_val,
+                    )
 
             business_state_after = env.get_business_state(customer_id).model_dump()
             business_delta = compute_business_delta(business_state_before, business_state_after)
@@ -358,6 +377,7 @@ def rollout(
                 terminal_success_probability=wm_terminal_success,
                 next_user_act=wm_next_user_act,
                 goal_progress=wm_goal_progress,
+                executed_action_hash=executed_action_hash_val,
             )
             all_records.append(record.to_dict())
 

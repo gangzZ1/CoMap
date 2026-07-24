@@ -25,12 +25,44 @@ class PlanningResult:
     ranked_candidates: list[RankedCandidate] = field(default_factory=list)
     selected_action: dict[str, Any] = field(default_factory=dict)
     selected_candidate_id: Optional[str] = None
+    baseline_candidate_id: Optional[str] = None
     selection_source: str = "rule_fallback"
     replay_result: Optional[dict[str, Any]] = None
     regeneration_count: int = 0
     snapshot_id: Optional[str] = None
     state_restored: bool = False
     replay_results: list = field(default_factory=list)
+    # P0-10: Full gate evidence
+    student_predictions: dict[str, Any] = field(default_factory=dict)
+    ema_predictions: dict[str, Any] = field(default_factory=dict)
+    disagreements: dict[str, Any] = field(default_factory=dict)
+    gate_decisions: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        def _serialize(v):
+            if hasattr(v, 'to_dict'):
+                return v.to_dict()
+            if hasattr(v, 'model_dump'):
+                return v.model_dump()
+            if isinstance(v, dict):
+                return {kk: _serialize(vv) for kk, vv in v.items()}
+            if isinstance(v, list):
+                return [_serialize(vv) for vv in v]
+            return v
+        return {
+            "baseline_candidate_id": self.baseline_candidate_id,
+            "ranked_candidates": _serialize(self.ranked_candidates),
+            "selected_candidate_id": self.selected_candidate_id,
+            "selection_source": self.selection_source,
+            "replay_results": _serialize(self.replay_results),
+            "state_restored": self.state_restored,
+            "regeneration_count": self.regeneration_count,
+            "snapshot_id": self.snapshot_id,
+            "student_predictions": _serialize(self.student_predictions),
+            "ema_predictions": _serialize(self.ema_predictions),
+            "disagreements": _serialize(self.disagreements),
+            "gate_decisions": _serialize(self.gate_decisions),
+        }
 
 
 class VerifiedActionPlanner:
@@ -107,25 +139,40 @@ class VerifiedActionPlanner:
                 candidates, student_world_model, ema_teacher, world_model_tokenizer, state,
             )
 
+            # P0-10: Extract gate evidence from ranked candidates
+            student_preds = {r.candidate.candidate_id: r.student_prediction for r in ranked if r.student_prediction is not None}
+            ema_preds = {r.candidate.candidate_id: r.ema_prediction for r in ranked if r.ema_prediction is not None}
+            disag_map = {r.candidate.candidate_id: r.disagreement for r in ranked if r.disagreement is not None}
+            gate_map = {r.candidate.candidate_id: r.gate_decision for r in ranked if r.gate_decision is not None}
+            baseline_cid = next((c.candidate_id for c in all_candidates if c.is_policy_draft and c.parse_valid), None)
+
+            def _make_result(**overrides):
+                kwargs = {
+                    "candidates": all_candidates,
+                    "ranked_candidates": ranked,
+                    "regeneration_count": regeneration_count,
+                    "snapshot_id": snapshot.state_hash if snapshot else None,
+                    "baseline_candidate_id": baseline_cid,
+                    "student_predictions": student_preds,
+                    "ema_predictions": ema_preds,
+                    "disagreements": disag_map,
+                    "gate_decisions": gate_map,
+                }
+                kwargs.update(overrides)
+                return PlanningResult(**kwargs)
+
             accept_candidates = [r for r in ranked if r.gate_decision == "accept_prediction" and r.candidate.parse_valid]
             replay_candidates = [r for r in ranked if r.gate_decision == "require_replay" and r.candidate.parse_valid]
-            reject_candidates = [r for r in ranked if r.gate_decision in ("reject_or_regenerate", "reject_invalid_json", "reject_invalid_tool")]
 
             if accept_candidates:
                 best = accept_candidates[0]
-                selection_source = "low_disagreement_accept"
-                return PlanningResult(
-                    candidates=all_candidates,
-                    ranked_candidates=ranked,
+                return _make_result(
                     selected_action=best.candidate.action if best.candidate and best.candidate.action else {},
                     selected_candidate_id=best.candidate.candidate_id if best.candidate else None,
-                    selection_source=selection_source,
-                    regeneration_count=regeneration_count,
-                    snapshot_id=snapshot.state_hash if snapshot else None,
+                    selection_source="low_disagreement_accept",
                 )
 
             if replay_candidates and snapshot is not None and env is not None:
-                # P0-09: find policy draft as baseline
                 policy_draft = next(
                     (c.action for c in all_candidates if c.is_policy_draft and c.parse_valid),
                     None,
@@ -138,15 +185,11 @@ class VerifiedActionPlanner:
                 if replayed is not None:
                     best_rc, replay_result = replayed
                     snapshot.restore(env, user_simulator)
-                    return PlanningResult(
-                        candidates=all_candidates,
-                        ranked_candidates=ranked,
+                    return _make_result(
                         selected_action=best_rc.candidate.action if best_rc.candidate and best_rc.candidate.action else {},
                         selected_candidate_id=best_rc.candidate.candidate_id if best_rc.candidate else None,
                         selection_source="replay_verified",
                         replay_result=replay_result,
-                        regeneration_count=regeneration_count,
-                        snapshot_id=snapshot.state_hash if snapshot else None,
                         state_restored=True,
                         replay_results=[replay_result],
                     )
