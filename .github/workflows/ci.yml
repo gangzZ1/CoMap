@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, fix/customer-mvp]
+    branches: [main, fix/online-verified-planning-loop]
   pull_request:
     branches: [main]
 
@@ -24,12 +24,12 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install pydantic>=2.0 pyyaml pytest ruff
       - name: Compile check
-        run: python -m compileall comap/ -q
+        run: python -m compileall -q cc tests
       - name: Ruff check
         run: |
           pip install ruff
-          ruff check comap/ tests/ --select E,F,W --ignore E501
+          ruff check cc tests --select E,F,W --ignore E501
       - name: Run tests
         run: |
-          export PYTHONPATH=comap
+          export PYTHONPATH=cc
           python -m pytest tests/ -q -m "not slow" --tb=short

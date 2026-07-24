@@ -4,7 +4,7 @@
   <a href="https://arxiv.org/abs/2606.02372">
     <img src="https://img.shields.io/badge/arXiv-2606.02372-b31b1b.svg" alt="arXiv">
   </a>
-  <a href="comap/LICENSE">
+  <a href="cc/LICENSE">
     <img src="https://img.shields.io/badge/License-Apache--2.0-green.svg" alt="License">
   </a>
 </p>
@@ -68,14 +68,14 @@ Real Environment Sampling
 
 ### Original CoMAP vs Customer Service Extension
 
-The original CoMAP framework (ALFWorld/ETO/SDPO) is preserved under `comap/integrations/eto/`, `comap/integrations/sdpo/`, and `comap/orchestrator/`. The customer service extension adds new interfaces, environment adapters, verifiers, and training pipelines under `comap/customer_service/`, `comap/integrations/mock_retail/`, and `comap/world_model/` without modifying the original ALFWorld text parser or ETO/SDPO code.
+The original CoMAP framework (ALFWorld/ETO/SDPO) is preserved under `cc/integrations/eto/`, `cc/integrations/sdpo/`, and `cc/orchestrator/`. The customer service extension adds new interfaces, environment adapters, verifiers, and training pipelines under `cc/customer_service/`, `cc/integrations/mock_retail/`, and `cc/world_model/` without modifying the original ALFWorld text parser or ETO/SDPO code.
 
 ### Mock Environment Disclaimer
 
 **`MockRetailEnvironment` is NOT the official τ³-bench environment.** It is a simplified 5-tool, 30-task mock for unit testing and local closed-loop validation. It does not represent real customer service complexity. Official benchmark integration (P3) requires installing the `tau3-bench` package separately.
 
 ```
-comap/
+cc/
 ├── customer_service/          # Core business logic
 │   ├── schemas.py             # Pydantic models (AgentAction, BeliefState, BusinessState, StepRecord)
 │   ├── interfaces.py          # CustomerServiceEnvironment Protocol
@@ -128,7 +128,7 @@ The official τ³ customer service benchmark is **not yet integrated** (P3 pendi
 - **Python**: 3.10+ required by τ³
 - **Environment variables**: Set per official τ³ documentation
 
-The adapter layer (`comap/integrations/tau3/`) maps:
+The adapter layer (`cc/integrations/tau3/`) maps:
 ```
 Official Task → CustomerTask
 Official Tool Schema → ToolDefinition
@@ -147,7 +147,7 @@ Official termination → OutcomeVerificationResult
 pip install -r requirements.txt
 
 # Run all tests (from repo root)
-export PYTHONPATH=comap
+export PYTHONPATH=cc
 python -m pytest tests/ -q
 
 # Run specific phase tests
@@ -156,7 +156,7 @@ python -m pytest tests/world_model/test_p4_inference.py -q
 python -m pytest tests/customer_service/test_p7_coevolution.py -q
 
 # Compile check
-python -m compileall comap/ -q
+python -m compileall cc/ -q
 ```
 
 ---
@@ -165,16 +165,16 @@ python -m compileall comap/ -q
 
 ```bash
 # Single-round Verify-SFT smoke test (no GPU needed)
-python -m training.run_co_evolution --config comap/training/configs/mock_retail_smoke.yaml
+python -m training.run_co_evolution --config cc/training/configs/mock_retail_smoke.yaml
 
 # WM-only smoke test (EMA off)
-python -m training.run_co_evolution --config comap/training/configs/mock_retail_wm_smoke.yaml
+python -m training.run_co_evolution --config cc/training/configs/mock_retail_wm_smoke.yaml
 
 # WM + EMA smoke test
-python -m training.run_co_evolution --config comap/training/configs/mock_retail_wm_ema_smoke.yaml
+python -m training.run_co_evolution --config cc/training/configs/mock_retail_wm_ema_smoke.yaml
 
 # Full 2-round co-evolution smoke test
-python -m training.run_co_evolution --config comap/training/configs/mock_retail_full_coevolution_smoke.yaml
+python -m training.run_co_evolution --config cc/training/configs/mock_retail_full_coevolution_smoke.yaml
 ```
 
 ---
@@ -183,13 +183,13 @@ python -m training.run_co_evolution --config comap/training/configs/mock_retail_
 
 ```bash
 # Base rollout (no training)
-bash comap/scripts/run_customer_rollout.sh --config comap/training/configs/experiments/base.yaml
+bash cc/scripts/run_customer_rollout.sh --config cc/training/configs/experiments/base.yaml
 
 # Verify-SFT (single round with corrections)
-bash comap/scripts/run_customer_coevolution.sh --config comap/training/configs/experiments/verify_sft.yaml
+bash cc/scripts/run_customer_coevolution.sh --config cc/training/configs/experiments/verify_sft.yaml
 
 # Success-only SFT
-bash comap/scripts/run_customer_coevolution.sh --config comap/training/configs/experiments/sft.yaml
+bash cc/scripts/run_customer_coevolution.sh --config cc/training/configs/experiments/sft.yaml
 ```
 
 ---
@@ -198,13 +198,13 @@ bash comap/scripts/run_customer_coevolution.sh --config comap/training/configs/e
 
 ```bash
 # WM training only (from rollout data)
-bash comap/scripts/run_customer_wm_train.sh \
+bash cc/scripts/run_customer_wm_train.sh \
   --train-jsonl outputs/rollout.jsonl \
   --model-name-or-path <model_path> \
   --output-dir outputs/wm_checkpoint
 
 # Or as part of co-evolution (WM trained automatically)
-bash comap/scripts/run_customer_coevolution.sh --config comap/training/configs/mock_retail_wm_smoke.yaml
+bash cc/scripts/run_customer_coevolution.sh --config cc/training/configs/mock_retail_wm_smoke.yaml
 ```
 
 ---
@@ -213,17 +213,17 @@ bash comap/scripts/run_customer_coevolution.sh --config comap/training/configs/m
 
 ```bash
 # Full multi-round co-evolution with WM + EMA + corrections
-bash comap/scripts/run_customer_coevolution.sh \
-  --config comap/training/configs/mock_retail_full_coevolution_smoke.yaml
+bash cc/scripts/run_customer_coevolution.sh \
+  --config cc/training/configs/mock_retail_full_coevolution_smoke.yaml
 
 # With explicit model path
 python -m training.run_co_evolution \
-  --config comap/training/configs/mock_retail_full_coevolution_smoke.yaml \
+  --config cc/training/configs/mock_retail_full_coevolution_smoke.yaml \
   --policy-model-name-or-path <model> \
   --world-model-name-or-path <model>
 
 # Aggregate metrics after run
-bash comap/scripts/run_aggregate_metrics.sh --output-dir outputs/coevolution_run
+bash cc/scripts/run_aggregate_metrics.sh --output-dir outputs/coevolution_run
 ```
 
 ---
@@ -233,7 +233,7 @@ bash comap/scripts/run_aggregate_metrics.sh --output-dir outputs/coevolution_run
 ```bash
 # Resume co-evolution from round N checkpoint
 python -m training.run_co_evolution \
-  --config comap/training/configs/mock_retail_full_coevolution_smoke.yaml \
+  --config cc/training/configs/mock_retail_full_coevolution_smoke.yaml \
   --resume-from-checkpoint outputs/coevolution/round_2
 
 # Resume world model training
