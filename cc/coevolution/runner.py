@@ -167,8 +167,9 @@ class CoEvolutionRunner:
         wm_train_result = None
         wm_eval_result = None
 
+        current_ema_teacher = None
         if use_world_model and len(train_records) > 0:
-            wm_model, wm_tokenizer, wm_train_result, wm_eval_result, wm_training_seconds = self._stage3_train_wm(
+            wm_model, wm_tokenizer, wm_train_result, wm_eval_result, wm_training_seconds, current_ema_teacher = self._stage3_train_wm(
                 round_id, train_records, round_dir, env, val_tasks, model, tokenizer,
                 wm_model_path=wm_model_path or policy_model_path,
                 use_ema_distillation=use_ema_distillation,
@@ -179,6 +180,7 @@ class CoEvolutionRunner:
             wm_train_result, round_dir, tool_schemas,
             disable_gate=disable_gate_for_round0,
             policy_model=model, policy_tokenizer=tokenizer,
+            current_ema_teacher=current_ema_teacher,
         )
 
         gate_records = self._collect_online_gate_records(train_records, gate_records_from_trajectories)
@@ -528,6 +530,30 @@ class CoEvolutionRunner:
         wm_training_seconds = time.time() - wm_train_start
         print(f"  WM training complete: {wm_train_result.get('final_metrics', {})}")
 
+        # P0-05: Build EMA teacher from current round training
+        current_ema_teacher = None
+        if use_ema_distillation and use_wm_lora:
+            from world_model.ema import LoRAEMATeacher
+            ema_info = wm_train_result.get("ema_checkpoint_info", {})
+            ema_path = ema_info.get("ema_teacher_path")
+            if ema_path and Path(ema_path).exists():
+                try:
+                    current_ema_teacher = LoRAEMATeacher.from_checkpoint(
+                        wm_model, ema_path,
+                        device=next(wm_model.parameters()).device,
+                    )
+                    print(f"  [R{round_id}] EMA teacher loaded for validation: {ema_path}")
+                except Exception as e:
+                    if self.features.get("use_disagreement_gate", False):
+                        raise RuntimeError(
+                            f"Full method requires EMA teacher but loading failed: {e}"
+                        ) from e
+                    print(f"  [R{round_id}] WARNING: EMA teacher loading failed (gate disabled, continuing): {e}")
+            elif self.features.get("use_disagreement_gate", False):
+                raise RuntimeError(
+                    f"Full method requires EMA teacher but checkpoint not found at {ema_path}"
+                )
+
         print(f"  [R{round_id}] Evaluating world model...")
         current_policy_ckpt = f"round_{round_id - 1}" if round_id > 0 else "base"
         planner = None
@@ -539,7 +565,7 @@ class CoEvolutionRunner:
         val_records = _rollout(
             model, tokenizer, env, val_tasks, self.config,
             round_id=round_id, policy_ckpt=current_policy_ckpt, output_dir=val_rollout_dir,
-            planner=planner, world_model=wm_model, world_model_tokenizer=wm_tokenizer, ema_teacher=None,
+            planner=planner, world_model=wm_model, world_model_tokenizer=wm_tokenizer, ema_teacher=current_ema_teacher,
         )
         wm_eval_dir = round_dir / "wm_eval"
         tool_schemas = env.tool_schemas if hasattr(env, "tool_schemas") else {}
@@ -555,7 +581,7 @@ class CoEvolutionRunner:
         print(f"  WM eval: json_valid_rate={wm_metrics.get('json_valid_rate_metrics', {}).get('json_valid_rate', 'N/A')}")
         write_json(wm_eval_result, round_dir / "wm_eval_summary.json")
 
-        return wm_model, wm_tokenizer, wm_train_result, wm_eval_result, wm_training_seconds
+        return wm_model, wm_tokenizer, wm_train_result, wm_eval_result, wm_training_seconds, current_ema_teacher
 
     def _stage4_planning_gate_replay(
         self,
@@ -571,6 +597,7 @@ class CoEvolutionRunner:
         disable_gate: bool = False,
         policy_model=None,
         policy_tokenizer=None,
+        current_ema_teacher=None,
     ) -> tuple[list[dict], list[dict]]:
         print(f"  [R{round_id}] Stage 4: Build verified Policy SFT data (planning, gating, replay)...")
 
@@ -604,8 +631,8 @@ class CoEvolutionRunner:
             tool_schemas=tool_schemas,
         )
 
-        ema_teacher = None
-        if use_gate and wm_train_result is not None:
+        ema_teacher = current_ema_teacher  # P0-05: use EMA from Stage 3 if available
+        if use_gate and ema_teacher is None and wm_train_result is not None:
             from world_model.ema import LoRAEMATeacher
             ema_ckpt = Path(wm_train_result.get("output_dir", "")) / "ema_teacher_lora.pt"
             if ema_ckpt.exists() and hasattr(wm_model, "base_model"):
@@ -614,6 +641,10 @@ class CoEvolutionRunner:
                         wm_model, str(ema_ckpt), device=next(wm_model.parameters()).device,
                     )
                 except Exception as e:
+                    if self.features.get("use_disagreement_gate", False):
+                        raise RuntimeError(
+                            f"Full method requires EMA teacher but loading failed: {e}"
+                        ) from e
                     print(f"  Warning: could not load LoRA EMA teacher: {e}")
                     ema_teacher = None
 
