@@ -134,12 +134,15 @@ class ReplaySnapshot:
         return copy.deepcopy(self.belief_state)
 
     @staticmethod
-    def compute_state_hash(env, user_simulator) -> str:
+    def compute_state_hash(env, user_simulator, *, belief_state=None, dialogue_history=None) -> str:
+        """Canonical state hash from live objects (not cached snapshot fields)."""
         env_state = env.export_state()
         user_sim_state = user_simulator.export_state() if user_simulator is not None else {}
         canonical = json.dumps({
             "environment_state": env_state,
             "user_simulator_state": user_sim_state,
+            "belief_state": belief_state or {},
+            "dialogue_history": dialogue_history or [],
         }, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 

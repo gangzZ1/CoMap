@@ -125,9 +125,15 @@ class VerifiedActionPlanner:
                 )
 
             if replay_candidates and snapshot is not None and env is not None:
+                # P0-09: find policy draft as baseline
+                policy_draft = next(
+                    (c.action for c in all_candidates if c.is_policy_draft and c.parse_valid),
+                    None,
+                )
                 replayed = self._replay_candidates(
                     replay_candidates, snapshot, env, user_simulator,
                     tool_verifier, sop_verifier, goal_conditions, state,
+                    policy_draft=policy_draft,
                 )
                 if replayed is not None:
                     best_rc, replay_result = replayed
@@ -220,9 +226,8 @@ class VerifiedActionPlanner:
 
             filtered.append(c)
 
-        if not filtered:
-            filtered = [c for c in candidates if c.parse_valid]
-
+        # P0-08: Never reintroduce invalid candidates. If all are invalid,
+        # return empty list — caller must regenerate or fallback.
         return filtered
 
     def _replay_candidates(
@@ -235,22 +240,37 @@ class VerifiedActionPlanner:
         sop_verifier,
         goal_conditions,
         state: dict[str, Any],
+        policy_draft: Optional[dict[str, Any]] = None,
     ):
         from customer_service.replay.counterfactual_replay import compare_actions_from_same_snapshot
 
         customer_id = state.get("customer_id", "")
         task_id = snapshot.task_id if hasattr(snapshot, "task_id") else ""
 
+        # P0-09: Use real policy draft as baseline, never noop
+        baseline_action = None
+        if policy_draft:
+            baseline_action = policy_draft
+        elif replay_candidates:
+            # Fallback: use first replay candidate as baseline for comparison
+            baseline_action = replay_candidates[0].candidate.action
+
+        if not baseline_action:
+            logger.warning("No baseline action for replay comparison")
+            return None
+
         for rc in replay_candidates:
             if not rc.candidate.action:
                 continue
+            correction_action = rc.candidate.action
+            if correction_action == baseline_action:
+                continue
 
-            dummy_original = {"strategy": "noop", "tool_call": None, "response": ""}
             try:
                 replay_result = compare_actions_from_same_snapshot(
                     snapshot=snapshot,
-                    original_action=dummy_original,
-                    correction_action=rc.candidate.action,
+                    original_action=baseline_action,
+                    correction_action=correction_action,
                     env=env,
                     user_simulator=user_simulator,
                     tool_verifier=tool_verifier,
@@ -284,6 +304,7 @@ class VerifiedActionPlanner:
         return self.generator.generate(
             policy_model, policy_tokenizer, state,
             num_candidates=self.num_candidates,
+            state=state,  # P0-08: pass state explicitly for rule-based candidate slot filling
         )
 
     def _predict_gate_rank(self, candidates, wm, ema, wm_tokenizer, state):

@@ -16,6 +16,7 @@ class ActionCandidate:
     generation_score: Optional[float]
     parse_valid: bool
     source: str
+    is_policy_draft: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -60,6 +61,13 @@ class CandidateGenerator:
 
         candidates = self._filter_unknown_tools(candidates)
         candidates = self._deduplicate(candidates)
+
+        # P0-09: Mark first valid model-generated candidate as policy_draft
+        draft_marked = False
+        for c in candidates:
+            if c.source == "model" and c.parse_valid and not draft_marked:
+                c.is_policy_draft = True
+                draft_marked = True
 
         return candidates[:k]
 
