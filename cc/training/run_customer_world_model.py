@@ -255,11 +255,11 @@ def _load_checkpoint(
     use_lora_ema: bool = False,
 ) -> None:
     optimizer_path = resume_path / "optimizer.pt"
-    if optimizer_path.exists():
+    if optimizer is not None and optimizer_path.exists():
         optimizer.load_state_dict(torch.load(optimizer_path, map_location="cpu"))
 
     scheduler_path = resume_path / "scheduler.pt"
-    if scheduler_path.exists():
+    if scheduler is not None and scheduler_path.exists():
         scheduler.load_state_dict(torch.load(scheduler_path, map_location="cpu"))
 
     trainer_state_path = resume_path / "trainer_state.json"

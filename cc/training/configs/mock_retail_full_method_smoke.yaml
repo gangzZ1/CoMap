@@ -1,0 +1,123 @@
+experiment:
+  name: mock_retail_full_method_smoke
+  seed: 42
+  num_rounds: 2
+
+features:
+  use_world_model: true
+  use_ema_distillation: true
+  use_planning: true
+  use_disagreement_gate: true
+  use_counterfactual_replay: true
+  use_verified_corrections: true
+  use_multi_round: true
+
+uncertainty_gate:
+  weights:
+    tool: 0.20
+    business: 0.30
+    belief: 0.20
+    next_user_act: 0.10
+    goal_progress: 0.20
+  low_threshold: 0.15
+  high_threshold: 0.35
+
+planning:
+  num_candidates: 2
+  temperature: 0.7
+  top_p: 0.9
+  max_regeneration_attempts: 2
+  safe_fallback_strategy: clarify
+
+policy:
+  model_name_or_path: null
+  learning_rate: 1.0e-4
+  epochs: 1
+  batch_size: 4
+  gradient_accumulation_steps: 1
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  success_sample_weight: 1.0
+  correction_sample_weight: 1.5
+
+world_model:
+  model_name_or_path: null
+  max_input_length: 2048
+  max_target_length: 256
+  learning_rate: 2.0e-5
+  epochs_per_round: 1
+  batch_size: 4
+  gradient_accumulation_steps: 1
+  ema_momentum: 0.99
+  distill_weight: 0.1
+  distill_temperature: 2.0
+  consistency_verification_weight: 0.0
+  use_lora: true
+  lora_rank: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+
+replay:
+  min_reward_gain: 0.01
+  min_progress_gain: 0.0
+  require_strict_improvement: true
+  high_risk_tools:
+    - cancel_order
+    - issue_refund
+
+data:
+  train_split: train
+  validation_split: validation
+  test_split: test
+
+rollout:
+  max_steps: 3
+  temperature: 0.0
+  save_raw_model_output: true
+
+tools:
+  verify_customer:
+    type: object
+    properties:
+      customer_id:
+        type: string
+    required:
+      - customer_id
+  query_order:
+    type: object
+    properties:
+      order_id:
+        type: string
+    required:
+      - order_id
+  cancel_order:
+    type: object
+    properties:
+      order_id:
+        type: string
+    required:
+      - order_id
+  check_return_eligibility:
+    type: object
+    properties:
+      order_id:
+        type: string
+    required:
+      - order_id
+  issue_refund:
+    type: object
+    properties:
+      order_id:
+        type: string
+      amount:
+        type: number
+    required:
+      - order_id
+
+sop_rules_path: null
+
+verification:
+  require_tool_valid: true
+  require_sop_valid: true
+  require_no_severe_side_effects: true

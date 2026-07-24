@@ -205,7 +205,6 @@ class CoEvolutionRunner:
                 "replay_metrics": compute_replay_metrics(replay_records),
                 "features": self.features,
             }
-            self.all_round_metrics.append(round_metrics)
             _save_round_checkpoint(
                 self.output_dir, round_id,
                 policy_model=model, policy_tokenizer=tokenizer,
@@ -516,7 +515,7 @@ class CoEvolutionRunner:
             ema_momentum=wm_cfg.get("ema_momentum", 0.99),
             distill_weight=distill_weight,
             distill_temperature=wm_cfg.get("distill_temperature", 2.0),
-            consistency_weight=wm_cfg.get("consistency_weight", 0.0),
+            consistency_verification_weight=wm_cfg.get("consistency_verification_weight", 0.0),
             learning_rate=wm_cfg.get("learning_rate", 2e-5),
             epochs=wm_cfg.get("epochs_per_round", wm_cfg.get("epochs", 1)),
             batch_size=wm_cfg.get("batch_size", 4),
@@ -844,6 +843,7 @@ class CoEvolutionRunner:
             learning_rate=policy_cfg.get("learning_rate", 1e-4),
             epochs=policy_cfg.get("epochs", 2),
             batch_size=policy_cfg.get("batch_size", 4),
+            gradient_accumulation_steps=policy_cfg.get("gradient_accumulation_steps", 4),
             success_sample_weight=policy_cfg.get("success_sample_weight", 1.0),
             correction_sample_weight=policy_cfg.get("correction_sample_weight", 1.5),
             seed=self.config.get("experiment", {}).get("seed", 42),

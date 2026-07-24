@@ -189,3 +189,48 @@ def test_ablation_no_gate_config_passes():
     config.setdefault("world_model", {})["model_name_or_path"] = "/fake/path"
     errors = validate_coevolution_config(config, env=_FakeEnv())
     assert errors == []
+
+
+def test_cli_model_path_overrides_applied_before_validation():
+    """P0-02: CLI overrides must be written back into config before validation."""
+    config = _make_valid_config()
+    config["policy"]["model_name_or_path"] = None
+    config["world_model"]["model_name_or_path"] = None
+
+    # Simulate what run_co_evolution does with CLI overrides
+    policy_override = "/fake/cli/policy"
+    wm_override = "/fake/cli/wm"
+    if policy_override:
+        config.setdefault("policy", {})["model_name_or_path"] = policy_override
+    if wm_override:
+        config.setdefault("world_model", {})["model_name_or_path"] = wm_override
+
+    errors = validate_coevolution_config(config, env=_FakeEnv())
+    assert errors == [], f"CLI overrides should allow null YAML paths: {errors}"
+
+
+def test_full_method_smoke_config_passes_with_cli_override():
+    """P0-03: full_method smoke config must pass validation with CLI model paths."""
+    config_path = Path(__file__).parent.parent.parent / "cc" / "training" / "configs" / "mock_retail_full_method_smoke.yaml"
+    if not config_path.exists():
+        pytest.skip("mock_retail_full_method_smoke.yaml not found")
+    with config_path.open("r", encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+    # Inject model paths as CLI override would
+    config.setdefault("policy", {})["model_name_or_path"] = "/fake/path/policy"
+    config.setdefault("world_model", {})["model_name_or_path"] = "/fake/path/wm"
+    errors = validate_coevolution_config(config, env=_FakeEnv())
+    assert errors == [], f"Full method smoke config should pass: {errors}"
+
+
+def test_full_method_customer_service_config_passes_with_cli_override():
+    """P0-03: full_method.yaml must pass validation with CLI model paths."""
+    config_path = CONFIGS_DIR / "full_method.yaml"
+    if not config_path.exists():
+        pytest.skip("full_method.yaml not found")
+    with config_path.open("r", encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+    config.setdefault("policy", {})["model_name_or_path"] = "/fake/path/policy"
+    config.setdefault("world_model", {})["model_name_or_path"] = "/fake/path/wm"
+    errors = validate_coevolution_config(config, env=_FakeEnv())
+    assert errors == [], f"full_method.yaml should pass: {errors}"

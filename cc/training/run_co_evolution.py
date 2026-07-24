@@ -827,8 +827,18 @@ def run_co_evolution(config_path: str, *, project_root: Optional[str] = None, dr
     features = config.get("features", {})
     policy_cfg = config.get("policy", {})
     wm_cfg = config.get("world_model", {})
-    policy_model_path = policy_model_path_override or policy_cfg.get("model_name_or_path")
-    wm_model_path = world_model_path_override or wm_cfg.get("model_name_or_path")
+
+    # P0-02: Write CLI overrides back into config before validation
+    if policy_model_path_override:
+        config.setdefault("policy", {})["model_name_or_path"] = policy_model_path_override
+    if world_model_path_override:
+        config.setdefault("world_model", {})["model_name_or_path"] = world_model_path_override
+
+    # Re-read after overrides
+    policy_cfg = config.get("policy", {})
+    wm_cfg = config.get("world_model", {})
+    policy_model_path = policy_cfg.get("model_name_or_path")
+    wm_model_path = wm_cfg.get("model_name_or_path")
 
     use_world_model = features.get("use_world_model", False)
     use_multi_round = features.get("use_multi_round", False)
